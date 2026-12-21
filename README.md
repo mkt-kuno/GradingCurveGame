@@ -5,9 +5,12 @@ DEM（個別要素法）物理シミュレーションを搭載した土質工�
 🎮 **公開URL**: https://mkt-kuno.github.io/GradingCurveGame/
 
 ## 特徴
-- **DEM 接触力学**: Hertz-Mindlin / Hooke 接触モデル、転がり抵抗、クーロン摩擦
-- **Force Chains 可視化**: 粒子間および壁面の接触力をヒートマップ力線とスパークでリアルタイム描画
-- **マルチレンダラー**: WebGPU（標準） ➔ WebGL ➔ Canvas2D（フォールバック）自動選択
+- **DEM 接触力学**: Hertz-Mindlin / Hooke 接触モデル、履歴付き接線ばね（Cundall–Strack）、転がり抵抗、クーロン摩擦。固定サブステップ・決定論的で、端末によらず同じ挙動
+- **Force Chains 可視化**: 粒子間・壁面の接触力を力の大きさに応じた太さの力線で描画、滑り接触（クーロン限界）を色分け
+- **粒径加積曲線 (SVG)**: D10/D30/D60、均等係数 Uc・曲率係数 Uc′、簡易土質分類（JGS 0051）
+- **砂・礫・岩らしい質感**: 決定論的プロシージャルテクスチャを全レンダラーで共有
+- **マルチレンダラー**: WebGPU ➔ WebGL ➔ Canvas2D を自動選択（実行中のデバイスロスト時も自動フォールバック）。どのバックエンドでも同じ見た目
+- **スマホ対応**: 縦持ち片手操作（タップ/ドラッグ/スワイプ）、一時停止、効果音
 - **PWA 対応**: Workbox によるオフライン動作およびインストール対応
 
 ## 開発
@@ -16,4 +19,5 @@ bun install
 bun run build    # 本番用ビルド（dist/game.js生成 + sw.js自動生成 + index.htmlスタンプ）
 bun run serve    # ローカル開発サーバー起動 (http://localhost:3000)
 bun run dev      # ビルド & サーバー起動
+bun run bench    # DEM ベンチマーク（速度・めり込み・決定論性）
 ```

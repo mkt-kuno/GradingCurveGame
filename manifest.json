@@ -2,14 +2,24 @@
   "id": "./",
   "name": "粒度分布ゲーム ～土質工学スイ◯ゲーム～",
   "short_name": "粒度分布",
-  "description": "土質工学DEM物理エンジンを使った粒度分布ゲーム",
+  "description": "土質工学DEM物理エンジンを使った粒度分布ゲーム / A soil-mechanics merge game with a DEM physics engine and a live grading curve",
+  "lang": "ja",
+  "dir": "ltr",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",
+  "display_override": [
+    "standalone",
+    "fullscreen"
+  ],
   "orientation": "any",
   "background_color": "#0a0a1a",
   "theme_color": "#0a0a1a",
-  "categories": ["games", "education"],
+  "categories": [
+    "games",
+    "education"
+  ],
+  "prefer_related_applications": false,
   "icons": [
     {
       "src": "icons/icon.png",

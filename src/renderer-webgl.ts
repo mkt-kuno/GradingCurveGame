@@ -1,550 +1,380 @@
 // ================================================================
-// WebGL Renderer — instanced procedural particles + instanced additive
-// Force Chains & glow effects. Used when WebGPU is missing
-// (Safari iOS, older browsers). Text & overlays on Canvas2D overlay.
+// WebGL1 scene backend (+ANGLE_instanced_arrays; OES_vertex_array_object
+// optional). Draws background, soft contact shadows and textured particles
+// from the shared procedural atlas (CPU-built mip chain, POT 2048²).
+// Particle shader: albedo sampled in the particle's rotating frame, lighting
+// layer sampled unrotated (world-space light), analytic AA disc mask.
+// Context loss marks the backend `lost`; renderer.ts swaps in a new one.
 // ================================================================
 
+import { GAME_W, GAME_H } from './constants';
+import type { RenderState } from './types';
+import type { SceneBackend, View } from './overlay';
 import {
-  LEVELS, GAME_W, GAME_H, WALL_T, CL, CR, CB, DANGER_Y, DROP_Y,
-  COMBO_TIMEOUT_STEPS, ContactVis, getForceColor, getForceRadius,
-} from './constants';
+  getTextureSet, packParticleInstances, packShadowInstances, copyCellMip,
+  PARTICLE_FLOATS, SHADOW_FLOATS, ATLAS_SIZE, COARSE_MIP_START, type TextureSet,
+} from './textures';
 
-interface Effect { x: number; y: number; r: number; alpha: number; color: string; }
-interface ScorePopup { x: number; y: number; text: string; timer: number; }
-interface RenderProfile {
-  forceChainStride: number;
-  effectiveForceChains: boolean;
-  drawParticleLabels: boolean;
-  minLabelRadius: number;
-  maxScorePopups: number;
-  showDropGuide: boolean;
-}
+const MAX_INST = 1024;
 
-function hexToRGB(hex: string): [number, number, number] {
-  const n = parseInt(hex.slice(1), 16);
-  return [(n >> 16) / 255, ((n >> 8) & 0xFF) / 255, (n & 0xFF) / 255];
-}
-
-// Precomputed per-level colors
-const LEVEL_FILL = new Float32Array(LEVELS.length * 3);
-const LEVEL_STROKE = new Float32Array(LEVELS.length * 3);
-for (let i = 0; i < LEVELS.length; i++) {
-  const [r, g, b] = hexToRGB(LEVELS[i].color);
-  const [sr, sg, sb] = hexToRGB(LEVELS[i].strokeColor);
-  LEVEL_FILL[i * 3] = r; LEVEL_FILL[i * 3 + 1] = g; LEVEL_FILL[i * 3 + 2] = b;
-  LEVEL_STROKE[i * 3] = sr; LEVEL_STROKE[i * 3 + 1] = sg; LEVEL_STROKE[i * 3 + 2] = sb;
-}
+const HP = `
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
+precision mediump float;
+#endif
+`;
 
 const VS_PARTICLE = `
 attribute vec2 aCorner;
-attribute vec2 aOffset;
-attribute float aRadius;
-attribute float aAngle;
-attribute vec3 aFillColor;
-attribute vec3 aStrokeColor;
-attribute float aLevel;
-uniform vec2 uResolution;
-varying vec2 vUv;
-varying vec3 vColor;
-varying vec3 vStroke;
-varying float vRadius;
-varying float vLevel;
+attribute vec4 aA;   // x, y, r, angle
+attribute vec3 aB;   // albedo uv centre, uv radius
+attribute vec3 aL;   // light uv centre, uv radius
+uniform vec3 uXf;    // 2/W, 2/H, device px per world unit
+varying vec2 vAlb;
+varying vec2 vLit;
+varying vec2 vC;
+varying float vRpx;
 void main() {
-  float c = cos(aAngle);
-  float s = sin(aAngle);
-  vec2 rot = vec2(aCorner.x * c - aCorner.y * s, aCorner.x * s + aCorner.y * c);
-  vec2 world = rot * aRadius + aOffset;
-  vec2 clip = (world / uResolution) * 2.0 - 1.0;
-  gl_Position = vec4(clip.x, -clip.y, 0.0, 1.0);
-  vUv = aCorner;
-  vColor = aFillColor;
-  vStroke = aStrokeColor;
-  vRadius = aRadius;
-  vLevel = aLevel;
+  float rpx = aA.z * uXf.z;
+  vec2 c = aCorner * (1.0 + 1.5 / max(rpx, 1.0));
+  vec2 w = aA.xy + c * aA.z;
+  gl_Position = vec4(w.x * uXf.x - 1.0, 1.0 - w.y * uXf.y, 0.0, 1.0);
+  float cs = cos(aA.w), sn = sin(aA.w);
+  vec2 rc = vec2(c.x * cs + c.y * sn, -c.x * sn + c.y * cs);
+  vAlb = aB.xy + rc * aB.z;
+  vLit = aL.xy + c * aL.z;
+  vC = c;
+  vRpx = rpx;
 }
 `;
 
-const FS_PARTICLE = `
-precision mediump float;
-varying vec2 vUv;
-varying vec3 vColor;
-varying vec3 vStroke;
-varying float vRadius;
-varying float vLevel;
-float hash(float n) {
-  return fract(sin(n) * 43758.5453123);
-}
+const FS_PARTICLE = HP + `
+uniform sampler2D uAtlas;
+varying vec2 vAlb;
+varying vec2 vLit;
+varying vec2 vC;
+varying float vRpx;
 void main() {
-  float dist = length(vUv);
-  if (dist > 1.0) { discard; }
-  float sw = 2.0 / vRadius;
-  if (dist > 1.0 - sw) {
-    gl_FragColor = vec4(vStroke, 1.0);
-    return;
-  }
-  vec3 lightC = min(vColor + 0.137, 1.0);
-  float ld = length(vUv - vec2(-0.25, -0.25));
-  float t = clamp((ld - 0.05) / 0.95, 0.0, 1.0);
-  vec3 gc = mix(lightC, vColor, t);
-  int li = int(vLevel + 0.5);
-  int dc = li * 6 + 4;
-  if (dc > 27) dc = 27;
-  for (int i = 0; i < 27; i++) {
-    if (i >= dc) break;
-    float seed = vLevel * 54321.0 + 7.0 + float(i) * 1337.0;
-    float dx = hash(seed) * 2.0 - 1.0;
-    float dy = hash(seed + 1.0) * 2.0 - 1.0;
-    if (dx*dx + dy*dy < 0.49) {
-      float d = length(vUv - vec2(dx * 0.7, dy * 0.7));
-      if (d < 0.05) { gc = mix(gc, vStroke * 0.5, 0.3); }
-    }
-  }
-  gl_FragColor = vec4(gc, 1.0);
+  vec3 alb = texture2D(uAtlas, vAlb).rgb;
+  vec4 L = texture2D(uAtlas, vLit);
+  float cov = clamp((1.0 - length(vC)) * vRpx + 0.5, 0.0, 1.0);
+  vec3 col = alb * (1.0 - L.a) + L.rgb;
+  gl_FragColor = vec4(col * cov, cov);
 }
 `;
 
-const VS_GLOW = `
+const VS_SPRITE = `
 attribute vec2 aCorner;
-attribute vec2 aOffset;
-attribute float aRadius;
-attribute vec3 aColor;
-attribute float aAlpha;
-uniform vec2 uResolution;
+attribute vec4 aA;   // x, y, halfSize, alpha
+attribute vec3 aB;   // uv centre, uv half size
+uniform vec3 uXf;
 varying vec2 vUv;
-varying vec3 vColor;
-varying float vAlpha;
+varying float vA;
 void main() {
-  vec2 world = aCorner * aRadius + aOffset;
-  vec2 clip = (world / uResolution) * 2.0 - 1.0;
-  gl_Position = vec4(clip.x, -clip.y, 0.0, 1.0);
-  vUv = aCorner;
-  vColor = aColor;
-  vAlpha = aAlpha;
+  vec2 w = aA.xy + aCorner * aA.z;
+  gl_Position = vec4(w.x * uXf.x - 1.0, 1.0 - w.y * uXf.y, 0.0, 1.0);
+  vUv = aB.xy + aCorner * aB.z;
+  vA = aA.w;
 }
 `;
 
-const FS_GLOW = `
-precision mediump float;
+const FS_SPRITE = HP + `
+uniform sampler2D uAtlas;
 varying vec2 vUv;
-varying vec3 vColor;
-varying float vAlpha;
+varying float vA;
+void main() { gl_FragColor = texture2D(uAtlas, vUv) * vA; }
+`;
+
+const VS_BG = `
+attribute vec2 aCorner;
+varying vec2 vUv;
 void main() {
-  float d = length(vUv);
-  if (d > 1.0) { discard; }
-  float fall = (1.0 - d) * (1.0 - d);
-  float core = max(0.0, 1.0 - d * 2.8);
-  vec3 rgb = mix(vColor, vec3(1.0, 0.95, 0.8), core * 0.75);
-  gl_FragColor = vec4(rgb * fall * vAlpha, fall * vAlpha);
+  gl_Position = vec4(aCorner, 0.0, 1.0);
+  vUv = vec2(aCorner.x * 0.5 + 0.5, 0.5 - aCorner.y * 0.5);
 }
 `;
 
-export class WebGLRenderer {
+const FS_BG = HP + `
+uniform sampler2D uTex;
+varying vec2 vUv;
+void main() { gl_FragColor = texture2D(uTex, vUv); }
+`;
+
+interface Prog {
+  p: WebGLProgram;
+  corner: number;
+  attrs: number[];
+  uXf: WebGLUniformLocation | null;
+  uTex: WebGLUniformLocation | null;
+}
+
+export class WebGLScene implements SceneBackend {
+  readonly kind = 'webgl' as const;
+  lost = false;
   private gl: WebGLRenderingContext;
-  private overlayCanvas: HTMLCanvasElement;
-  private overlayCtx: CanvasRenderingContext2D;
-  private particleProgram: WebGLProgram;
-  private glowProgram: WebGLProgram;
-  private quadVBO: WebGLBuffer;
-  private instVBO: WebGLBuffer;
-  private glowVBO: WebGLBuffer;
-  private maxInst = 512;
-  private maxGlowInst = 2048;
-  private extInst: ANGLE_instanced_arrays | null = null;
-  private vaoExt: OES_vertex_array_object | null = null;
-  private particleVAO: WebGLVertexArrayObjectOES | null = null;
-  private glowVAO: WebGLVertexArrayObjectOES | null = null;
-  private particleBind: (() => void) | null = null;
-  private glowBind: (() => void) | null = null;
+  private inst: ANGLE_instanced_arrays;
+  private vao: OES_vertex_array_object | null;
+  private particle: Prog;
+  private sprite: Prog;
+  private bgProg: Prog;
+  private quad: WebGLBuffer;
+  private pBuf: WebGLBuffer;
+  private sBuf: WebGLBuffer;
+  private pVao: WebGLVertexArrayObjectOES | null = null;
+  private sVao: WebGLVertexArrayObjectOES | null = null;
+  private bgVao: WebGLVertexArrayObjectOES | null = null;
+  private atlas: WebGLTexture;
+  private bgTex: WebGLTexture;
+  private pData = new Float32Array(MAX_INST * PARTICLE_FLOATS);
+  private sData = new Float32Array(MAX_INST * SHADOW_FLOATS);
+  private pViews: (Float32Array | undefined)[] = [];
+  private sViews: (Float32Array | undefined)[] = [];
+  private set: TextureSet = getTextureSet();
+  private uploaded = 0;
+  private coarseUploaded = -1;
+  private cellBuf = new Uint8Array(512 * 512 * 4);
+  private view: View | null = null;
+  private onLost = (e: Event) => { e.preventDefault(); this.lost = true; };
 
-  constructor(canvas: HTMLCanvasElement) {
+  constructor(private canvas: HTMLCanvasElement) {
     const gl = canvas.getContext('webgl', {
-      alpha: false,
-      antialias: false,
-      depth: false,
-      stencil: false,
-      powerPreference: 'high-performance',
+      alpha: false, antialias: false, depth: false, stencil: false,
+      premultipliedAlpha: true, preserveDrawingBuffer: false, powerPreference: 'high-performance',
     }) as WebGLRenderingContext | null;
     if (!gl) throw new Error('WebGL unavailable');
     this.gl = gl;
+    const inst = gl.getExtension('ANGLE_instanced_arrays');
+    if (!inst) throw new Error('ANGLE_instanced_arrays unavailable');
+    this.inst = inst;
+    this.vao = gl.getExtension('OES_vertex_array_object');
+    canvas.addEventListener('webglcontextlost', this.onLost);
+    if (gl.getParameter(gl.MAX_TEXTURE_SIZE) < ATLAS_SIZE) throw new Error('MAX_TEXTURE_SIZE too small');
 
-    this.extInst = gl.getExtension('ANGLE_instanced_arrays');
-    if (!this.extInst) throw new Error('instanced arrays unavailable');
-    this.vaoExt = gl.getExtension('OES_vertex_array_object');
+    this.particle = this.program(VS_PARTICLE, FS_PARTICLE, ['aA', 'aB', 'aL']);
+    this.sprite = this.program(VS_SPRITE, FS_SPRITE, ['aA', 'aB']);
+    this.bgProg = this.program(VS_BG, FS_BG, []);
 
-    this.particleProgram = this.compile(VS_PARTICLE, FS_PARTICLE);
-    this.glowProgram = this.compile(VS_GLOW, FS_GLOW);
+    this.quad = this.buffer(new Float32Array([-1, -1, 1, -1, -1, 1, -1, 1, 1, -1, 1, 1]), gl.STATIC_DRAW);
+    this.pBuf = this.buffer(this.pData.byteLength, gl.DYNAMIC_DRAW);
+    this.sBuf = this.buffer(this.sData.byteLength, gl.DYNAMIC_DRAW);
 
-    // Unit quad [-1, -1] to [1, 1]
-    const quad = new Float32Array([-1, -1, 1, -1, -1, 1, -1, 1, 1, -1, 1, 1]);
-    this.quadVBO = gl.createBuffer()!;
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.quadVBO);
-    gl.bufferData(gl.ARRAY_BUFFER, quad, gl.STATIC_DRAW);
+    // atlas with the full CPU mip chain (premultiplied data)
+    this.atlas = gl.createTexture()!;
+    gl.bindTexture(gl.TEXTURE_2D, this.atlas);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+    for (let m = 0; m < this.set.mipCount; m++) {
+      const s = ATLAS_SIZE >> m;
+      gl.texImage2D(gl.TEXTURE_2D, m, gl.RGBA, s, s, 0, gl.RGBA, gl.UNSIGNED_BYTE, this.set.mips[m]);
+    }
+    this.uploaded = this.set.readyOrder.length;
+    this.coarseUploaded = this.set.coarseVersion;
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
 
-    // Particle instance buffer: 11 floats per instance (44 bytes)
-    this.instVBO = gl.createBuffer()!;
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.instVBO);
-    gl.bufferData(gl.ARRAY_BUFFER, this.maxInst * 11 * 4, gl.DYNAMIC_DRAW);
+    this.bgTex = gl.createTexture()!;
+    gl.bindTexture(gl.TEXTURE_2D, this.bgTex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
 
-    // Glow instance buffer: 7 floats per instance (28 bytes)
-    this.glowVBO = gl.createBuffer()!;
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.glowVBO);
-    gl.bufferData(gl.ARRAY_BUFFER, this.maxGlowInst * 7 * 4, gl.DYNAMIC_DRAW);
+    // static uniforms
+    gl.useProgram(this.particle.p); gl.uniform1i(this.particle.uTex, 0);
+    gl.useProgram(this.sprite.p); gl.uniform1i(this.sprite.uTex, 0);
+    gl.useProgram(this.bgProg.p); gl.uniform1i(this.bgProg.uTex, 0);
 
-    this.setupVAOs();
-
-    // Overlay canvas for text & UI
-    this.overlayCanvas = document.createElement('canvas');
-    this.overlayCanvas.width = GAME_W;
-    this.overlayCanvas.height = GAME_H;
-    this.overlayCanvas.style.cssText = 'position:absolute;top:0;left:0;width:100%;height:100%;pointer-events:none;border-radius:12px;z-index:10';
-    this.overlayCtx = this.overlayCanvas.getContext('2d')!;
-    document.getElementById('game-section')!.style.position = 'relative';
-    document.getElementById('game-section')!.appendChild(this.overlayCanvas);
+    if (this.vao) {
+      this.pVao = this.vao.createVertexArrayOES();
+      this.vao.bindVertexArrayOES(this.pVao); this.bindParticle();
+      this.sVao = this.vao.createVertexArrayOES();
+      this.vao.bindVertexArrayOES(this.sVao); this.bindSprite();
+      this.bgVao = this.vao.createVertexArrayOES();
+      this.vao.bindVertexArrayOES(this.bgVao); this.bindBg();
+      this.vao.bindVertexArrayOES(null);
+    }
+    const err = gl.getError();
+    if (err !== gl.NO_ERROR && !gl.isContextLost()) throw new Error('WebGL init error 0x' + err.toString(16));
   }
 
-  private compile(vsSrc: string, fsSrc: string): WebGLProgram {
+  private program(vs: string, fs: string, attrs: string[]): Prog {
     const gl = this.gl;
-    const vs = gl.createShader(gl.VERTEX_SHADER)!;
-    gl.shaderSource(vs, vsSrc);
-    gl.compileShader(vs);
-    if (!gl.getShaderParameter(vs, gl.COMPILE_STATUS)) {
-      throw new Error('VS: ' + gl.getShaderInfoLog(vs));
-    }
-    const fs = gl.createShader(gl.FRAGMENT_SHADER)!;
-    gl.shaderSource(fs, fsSrc);
-    gl.compileShader(fs);
-    if (!gl.getShaderParameter(fs, gl.COMPILE_STATUS)) {
-      throw new Error('FS: ' + gl.getShaderInfoLog(fs));
-    }
-    const prog = gl.createProgram()!;
-    gl.attachShader(prog, vs);
-    gl.attachShader(prog, fs);
-    gl.linkProgram(prog);
-    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
-      throw new Error('link: ' + gl.getProgramInfoLog(prog));
-    }
-    return prog;
+    const sh = (type: number, src: string) => {
+      const s = gl.createShader(type)!;
+      gl.shaderSource(s, src);
+      gl.compileShader(s);
+      if (!gl.getShaderParameter(s, gl.COMPILE_STATUS) && !gl.isContextLost()) throw new Error('shader: ' + gl.getShaderInfoLog(s));
+      return s;
+    };
+    const p = gl.createProgram()!;
+    gl.attachShader(p, sh(gl.VERTEX_SHADER, vs));
+    gl.attachShader(p, sh(gl.FRAGMENT_SHADER, fs));
+    gl.linkProgram(p);
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS) && !gl.isContextLost()) throw new Error('link: ' + gl.getProgramInfoLog(p));
+    return {
+      p,
+      corner: gl.getAttribLocation(p, 'aCorner'),
+      attrs: attrs.map(a => gl.getAttribLocation(p, a)),
+      uXf: gl.getUniformLocation(p, 'uXf'),
+      uTex: gl.getUniformLocation(p, attrs.length ? 'uAtlas' : 'uTex'),
+    };
   }
 
-  private setupVAOs() {
+  private buffer(data: Float32Array | number, usage: number): WebGLBuffer {
     const gl = this.gl;
-    const inst = this.extInst!;
+    const b = gl.createBuffer()!;
+    gl.bindBuffer(gl.ARRAY_BUFFER, b);
+    if (typeof data === 'number') gl.bufferData(gl.ARRAY_BUFFER, data, usage);
+    else gl.bufferData(gl.ARRAY_BUFFER, data, usage);
+    return b;
+  }
 
-    const bindParticleAttribs = () => {
-      const p = this.particleProgram;
-      gl.bindBuffer(gl.ARRAY_BUFFER, this.quadVBO);
-      const corner = gl.getAttribLocation(p, 'aCorner');
-      gl.enableVertexAttribArray(corner);
-      gl.vertexAttribPointer(corner, 2, gl.FLOAT, false, 0, 0);
+  private bindCorner(prog: Prog) {
+    const gl = this.gl;
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.quad);
+    gl.enableVertexAttribArray(prog.corner);
+    gl.vertexAttribPointer(prog.corner, 2, gl.FLOAT, false, 0, 0);
+    this.inst.vertexAttribDivisorANGLE(prog.corner, 0);
+  }
 
-      gl.bindBuffer(gl.ARRAY_BUFFER, this.instVBO);
-      const stride = 11 * 4;
-      const attrs: [string, number, number][] = [
-        ['aOffset', 2, 0],
-        ['aRadius', 1, 8],
-        ['aAngle', 1, 12],
-        ['aFillColor', 3, 16],
-        ['aStrokeColor', 3, 28],
-        ['aLevel', 1, 40],
-      ];
-      for (const [name, size, offset] of attrs) {
-        const loc = gl.getAttribLocation(p, name);
-        if (loc >= 0) {
-          gl.enableVertexAttribArray(loc);
-          gl.vertexAttribPointer(loc, size, gl.FLOAT, false, stride, offset);
-          inst.vertexAttribDivisorANGLE(loc, 1);
-        }
+  private bindInstanced(prog: Prog, buf: WebGLBuffer, stride: number, sizes: number[]) {
+    const gl = this.gl;
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    let off = 0;
+    for (let i = 0; i < sizes.length; i++) {
+      const loc = prog.attrs[i];
+      if (loc >= 0) {
+        gl.enableVertexAttribArray(loc);
+        gl.vertexAttribPointer(loc, sizes[i], gl.FLOAT, false, stride * 4, off * 4);
+        this.inst.vertexAttribDivisorANGLE(loc, 1);
       }
-    };
+      off += sizes[i];
+    }
+  }
 
-    const bindGlowAttribs = () => {
-      const p = this.glowProgram;
-      gl.bindBuffer(gl.ARRAY_BUFFER, this.quadVBO);
-      const corner = gl.getAttribLocation(p, 'aCorner');
-      gl.enableVertexAttribArray(corner);
-      gl.vertexAttribPointer(corner, 2, gl.FLOAT, false, 0, 0);
+  private bindParticle() { this.bindCorner(this.particle); this.bindInstanced(this.particle, this.pBuf, PARTICLE_FLOATS, [4, 3, 3]); }
+  private bindSprite() { this.bindCorner(this.sprite); this.bindInstanced(this.sprite, this.sBuf, SHADOW_FLOATS, [4, 3]); }
+  private bindBg() { this.bindCorner(this.bgProg); }
 
-      gl.bindBuffer(gl.ARRAY_BUFFER, this.glowVBO);
-      const stride = 7 * 4;
-      const attrs: [string, number, number][] = [
-        ['aOffset', 2, 0],
-        ['aRadius', 1, 8],
-        ['aColor', 3, 12],
-        ['aAlpha', 1, 24],
-      ];
-      for (const [name, size, offset] of attrs) {
-        const loc = gl.getAttribLocation(p, name);
-        if (loc >= 0) {
-          gl.enableVertexAttribArray(loc);
-          gl.vertexAttribPointer(loc, size, gl.FLOAT, false, stride, offset);
-          inst.vertexAttribDivisorANGLE(loc, 1);
-        }
-      }
-    };
+  /** Without VAOs, attribute state is shared: disable instanced arrays of the other programs. */
+  private resetAttribs() {
+    const gl = this.gl;
+    for (const prog of [this.particle, this.sprite, this.bgProg]) {
+      for (const loc of prog.attrs) if (loc >= 0) { gl.disableVertexAttribArray(loc); this.inst.vertexAttribDivisorANGLE(loc, 0); }
+    }
+  }
 
-    if (this.vaoExt) {
-      this.particleVAO = this.vaoExt.createVertexArrayOES();
-      this.vaoExt.bindVertexArrayOES(this.particleVAO);
-      bindParticleAttribs();
-      this.glowVAO = this.vaoExt.createVertexArrayOES();
-      this.vaoExt.bindVertexArrayOES(this.glowVAO);
-      bindGlowAttribs();
-      this.vaoExt.bindVertexArrayOES(null);
+  private use(which: 0 | 1 | 2) {
+    if (this.vao) {
+      this.vao.bindVertexArrayOES(which === 0 ? this.pVao : which === 1 ? this.sVao : this.bgVao);
     } else {
-      this.particleBind = bindParticleAttribs;
-      this.glowBind = bindGlowAttribs;
+      this.resetAttribs();
+      if (which === 0) this.bindParticle(); else if (which === 1) this.bindSprite(); else this.bindBg();
     }
   }
 
-  private ensureInstanceCapacity(count: number) {
-    if (count <= this.maxInst) return;
-    let next = this.maxInst;
-    while (next < count) next *= 2;
-    this.maxInst = next;
+  resize(view: View, background: HTMLCanvasElement) {
+    this.view = view;
+    if (this.canvas.width !== view.w || this.canvas.height !== view.h) {
+      this.canvas.width = view.w;
+      this.canvas.height = view.h;
+    }
     const gl = this.gl;
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.instVBO);
-    gl.bufferData(gl.ARRAY_BUFFER, this.maxInst * 11 * 4, gl.DYNAMIC_DRAW);
+    if (gl.isContextLost()) return;
+    gl.bindTexture(gl.TEXTURE_2D, this.bgTex);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, background);
   }
 
-  private ensureGlowCapacity(count: number) {
-    if (count <= this.maxGlowInst) return;
-    let next = this.maxGlowInst;
-    while (next < count) next *= 2;
-    this.maxGlowInst = next;
+  /** Upload atlas cells finished since the last frame (all their mips). */
+  private syncAtlas() {
+    const set = this.set;
     const gl = this.gl;
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.glowVBO);
-    gl.bufferData(gl.ARRAY_BUFFER, this.maxGlowInst * 7 * 4, gl.DYNAMIC_DRAW);
+    if (this.uploaded >= set.readyOrder.length && this.coarseUploaded === set.coarseVersion) return;
+    gl.bindTexture(gl.TEXTURE_2D, this.atlas);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+    while (this.uploaded < set.readyOrder.length) {
+      const c = set.cells[set.readyOrder[this.uploaded++]];
+      for (let m = 0; m < set.mipCount; m++) {
+        const sm = c.s >> m;
+        if (sm < 1) break;
+        const data = copyCellMip(set, c, m, this.cellBuf);
+        gl.texSubImage2D(gl.TEXTURE_2D, m, c.x >> m, c.y >> m, sm, sm, gl.RGBA, gl.UNSIGNED_BYTE, data);
+      }
+    }
+    if (this.coarseUploaded !== set.coarseVersion) {
+      this.coarseUploaded = set.coarseVersion;
+      for (let m = COARSE_MIP_START; m < set.mipCount; m++) {
+        const s = ATLAS_SIZE >> m;
+        gl.texSubImage2D(gl.TEXTURE_2D, m, 0, 0, s, s, gl.RGBA, gl.UNSIGNED_BYTE, set.mips[m]);
+      }
+    }
   }
 
-  drawFrame(
-    pCount: number,
-    px: Float32Array, py: Float32Array, pRadius: Float32Array,
-    pAngle: Float32Array, pLevel: Int32Array,
-    contactVis: ContactVis[], contactVisLen: number,
-    effects: Effect[],
-    scorePopups: ScorePopup[],
-    comboCount: number,
-    comboTimer: number,
-    currentLevel: number,
-    dropX: number,
-    canDrop: boolean,
-    gameOver: boolean,
-    contactModel: string,
-    showForceChains: boolean,
-    dangerAlpha: number,
-    time: number,
-    profile: RenderProfile,
-  ) {
+  drawScene(s: RenderState) {
     const gl = this.gl;
-    const ctx = this.overlayCtx;
-    const inst = this.extInst!;
+    const v = this.view;
+    if (!v || this.lost) return;
+    if (gl.isContextLost()) { this.lost = true; return; }
+    this.syncAtlas();
 
-    const showPreview = !gameOver && canDrop;
-    const instCount = pCount + (showPreview ? 1 : 0);
-    this.ensureInstanceCapacity(instCount);
+    gl.viewport(0, 0, v.w, v.h);
+    gl.disable(gl.DEPTH_TEST);
+    gl.activeTexture(gl.TEXTURE0);
 
-    const data = new Float32Array(instCount * 11);
-    for (let i = 0; i < pCount; i++) {
-      const lv = pLevel[i];
-      const o = i * 11;
-      data[o] = px[i]; data[o + 1] = py[i];
-      data[o + 2] = pRadius[i]; data[o + 3] = pAngle[i];
-      data[o + 4] = LEVEL_FILL[lv * 3]; data[o + 5] = LEVEL_FILL[lv * 3 + 1]; data[o + 6] = LEVEL_FILL[lv * 3 + 2];
-      data[o + 7] = LEVEL_STROKE[lv * 3]; data[o + 8] = LEVEL_STROKE[lv * 3 + 1]; data[o + 9] = LEVEL_STROKE[lv * 3 + 2];
-      data[o + 10] = lv;
-    }
-    let previewX = 0;
-    if (showPreview) {
-      const r = LEVELS[currentLevel].radius;
-      previewX = Math.max(CL + r + 2, Math.min(CR - r - 2, dropX));
-      const o = pCount * 11;
-      data[o] = previewX; data[o + 1] = DROP_Y; data[o + 2] = r;
-      data[o + 3] = 0;
-      data[o + 4] = LEVEL_FILL[currentLevel * 3]; data[o + 5] = LEVEL_FILL[currentLevel * 3 + 1]; data[o + 6] = LEVEL_FILL[currentLevel * 3 + 2];
-      data[o + 7] = LEVEL_STROKE[currentLevel * 3]; data[o + 8] = LEVEL_STROKE[currentLevel * 3 + 1]; data[o + 9] = LEVEL_STROKE[currentLevel * 3 + 2];
-      data[o + 10] = currentLevel;
-    }
+    // background (opaque)
+    gl.disable(gl.BLEND);
+    gl.useProgram(this.bgProg.p);
+    gl.bindTexture(gl.TEXTURE_2D, this.bgTex);
+    this.use(2);
+    gl.drawArrays(gl.TRIANGLES, 0, 6);
 
-    // Glow instances: Vivid red contact sparks + effects
-    const chainsOn = showForceChains && profile.effectiveForceChains && contactVisLen > 0;
-    const stride = Math.max(1, profile.forceChainStride);
-    let glowCount = 0;
-    if (chainsOn) {
-      glowCount += Math.ceil(contactVisLen / stride);
-    }
-    glowCount += effects.length;
-    this.ensureGlowCapacity(glowCount);
-    const glow = new Float32Array(Math.max(glowCount, 1) * 7);
-    let gi = 0;
+    const n = Math.min(s.count, MAX_INST);
+    if (n > 0) {
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+      gl.bindTexture(gl.TEXTURE_2D, this.atlas);
+      const xf0 = 2 / GAME_W, xf1 = 2 / GAME_H, pxw = v.sx;
 
-    if (chainsOn) {
-      let maxF = 1;
-      for (let i = 0; i < contactVisLen; i += stride) {
-        if (contactVis[i].force > maxF) maxF = contactVis[i].force;
+      // contact shadows
+      if (s.profile.tier < 2) {
+        const ns = packShadowInstances(this.set, s, this.sData);
+        gl.useProgram(this.sprite.p);
+        gl.uniform3f(this.sprite.uXf, xf0, xf1, pxw);
+        gl.bindBuffer(gl.ARRAY_BUFFER, this.sBuf);
+        gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.sView(ns));
+        this.use(1);
+        this.inst.drawArraysInstancedANGLE(gl.TRIANGLES, 0, 6, ns);
       }
-      const invMax = 1 / maxF;
 
-      for (let i = 0; i < contactVisLen; i += stride) {
-        const c = contactVis[i];
-        const t = Math.min(c.force * invMax, 1);
-        const col = getForceColor(t);
-        const sparkR = getForceRadius(t);
-
-        const so = gi * 7;
-        glow[so] = c.x;
-        glow[so + 1] = c.y;
-        glow[so + 2] = sparkR;
-        glow[so + 3] = col[0];
-        glow[so + 4] = col[1];
-        glow[so + 5] = col[2];
-        glow[so + 6] = 0.55 + t * 0.45;
-        gi++;
-      }
+      // particles
+      const np = packParticleInstances(this.set, s, this.pData);
+      gl.useProgram(this.particle.p);
+      gl.uniform3f(this.particle.uXf, xf0, xf1, pxw);
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.pBuf);
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.pView(np));
+      this.use(0);
+      this.inst.drawArraysInstancedANGLE(gl.TRIANGLES, 0, 6, np);
     }
+    if (this.vao) this.vao.bindVertexArrayOES(null);
+  }
 
-    for (const e of effects) {
-      const c = hexToRGB(e.color);
-      const o = gi * 7;
-      glow[o] = e.x;
-      glow[o + 1] = e.y;
-      glow[o + 2] = e.r * 1.4;
-      glow[o + 3] = c[0];
-      glow[o + 4] = c[1];
-      glow[o + 5] = c[2];
-      glow[o + 6] = e.alpha * 0.5;
-      gi++;
-    }
+  // cached sub-views (one per distinct count -> no per-frame allocation)
+  private pView(n: number) { return this.pViews[n] ??= this.pData.subarray(0, n * PARTICLE_FLOATS); }
+  private sView(n: number) { return this.sViews[n] ??= this.sData.subarray(0, n * SHADOW_FLOATS); }
 
-    // ---- GL draw ----
-    gl.viewport(0, 0, GAME_W, GAME_H);
-    gl.clearColor(0.059, 0.059, 0.137, 1);
-    gl.clear(gl.COLOR_BUFFER_BIT);
-    gl.enable(gl.BLEND);
-
-    // 1. Draw particles
-    gl.useProgram(this.particleProgram);
-    gl.uniform2f(gl.getUniformLocation(this.particleProgram, 'uResolution'), GAME_W, GAME_H);
-    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
-
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.instVBO);
-    gl.bufferSubData(gl.ARRAY_BUFFER, 0, data);
-    if (this.vaoExt && this.particleVAO) this.vaoExt.bindVertexArrayOES(this.particleVAO);
-    else this.particleBind!();
-    inst.drawArraysInstancedANGLE(gl.TRIANGLES, 0, 6, instCount);
-
-    // 2. Draw Force Chains & Glows on top with additive blend
-    if (gi > 0) {
-      gl.useProgram(this.glowProgram);
-      gl.uniform2f(gl.getUniformLocation(this.glowProgram, 'uResolution'), GAME_W, GAME_H);
-      gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
-      gl.bindBuffer(gl.ARRAY_BUFFER, this.glowVBO);
-      gl.bufferSubData(gl.ARRAY_BUFFER, 0, glow.subarray(0, gi * 7));
-      if (this.vaoExt && this.glowVAO) this.vaoExt.bindVertexArrayOES(this.glowVAO);
-      else this.glowBind!();
-      inst.drawArraysInstancedANGLE(gl.TRIANGLES, 0, 6, gi);
-    }
-    if (this.vaoExt) this.vaoExt.bindVertexArrayOES(null);
-
-    // ---- Canvas2D overlay (text, walls) ----
-    ctx.clearRect(0, 0, GAME_W, GAME_H);
-
-    ctx.fillStyle = '#1e1e45';
-    ctx.fillRect(0, 0, WALL_T, GAME_H);
-    ctx.fillRect(CR, 0, WALL_T, GAME_H);
-    ctx.fillRect(0, CB, GAME_W, WALL_T);
-    ctx.strokeStyle = '#3a3a7a';
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.moveTo(CL, 0); ctx.lineTo(CL, CB); ctx.lineTo(CR, CB); ctx.lineTo(CR, 0);
-    ctx.stroke();
-
-    const dAlpha = dangerAlpha > 0 ? 0.7 + 0.3 * Math.abs(Math.sin(time / 130)) : 0.6;
-    ctx.strokeStyle = `rgba(255,160,0,${dAlpha})`;
-    ctx.lineWidth = 5;
-    ctx.setLineDash([12, 6]);
-    ctx.beginPath();
-    ctx.moveTo(CL, DANGER_Y); ctx.lineTo(CR, DANGER_Y);
-    ctx.stroke();
-    ctx.setLineDash([]);
-    ctx.fillStyle = `rgba(255,160,0,${dAlpha * 0.8})`;
-    ctx.font = '9px sans-serif';
-    ctx.textAlign = 'right';
-    ctx.fillText('DEAD LINE', CR - 4, DANGER_Y - 4);
-
-    if (!gameOver) {
-      for (let i = 0; i < pCount; i++) {
-        const r = pRadius[i];
-        if (!profile.drawParticleLabels && r < profile.minLabelRadius) continue;
-        const fontSize = Math.max(8, Math.floor(r * 0.3));
-        ctx.save();
-        ctx.translate(px[i], py[i]);
-        ctx.rotate(pAngle[i]);
-        ctx.font = `bold ${fontSize}px sans-serif`;
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'middle';
-        ctx.fillStyle = '#3E2723';
-        ctx.fillText(LEVELS[pLevel[i]].sieve, 0, 0);
-        ctx.restore();
-      }
-    }
-
-    if (showPreview) {
-      const r = LEVELS[currentLevel].radius;
-      const fontSize = Math.max(8, Math.floor(r * 0.3));
-      ctx.save();
-      ctx.translate(previewX, DROP_Y);
-      ctx.font = `bold ${fontSize}px sans-serif`;
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillStyle = '#3E2723';
-      ctx.fillText(LEVELS[currentLevel].sieve, 0, 0);
-      ctx.restore();
-    }
-
-    if (profile.showDropGuide && showPreview) {
-      ctx.strokeStyle = 'rgba(255,255,255,0.15)';
-      ctx.lineWidth = 1;
-      ctx.setLineDash([4, 4]);
-      ctx.beginPath();
-      ctx.moveTo(previewX, DROP_Y + LEVELS[currentLevel].radius);
-      ctx.lineTo(previewX, CB);
-      ctx.stroke();
-      ctx.setLineDash([]);
-    }
-
-    if (comboCount > 1) {
-      const remainingRatio = Math.max(0, comboTimer / COMBO_TIMEOUT_STEPS);
-      const cx = GAME_W / 2;
-      const cy = 46;
-      ctx.save();
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.font = '900 24px "Trebuchet MS", sans-serif';
-      ctx.fillStyle = '#ffd54f';
-      ctx.shadowColor = 'rgba(255, 193, 7, 0.4)';
-      ctx.shadowBlur = 12;
-      ctx.fillText(`COMBO x${comboCount}`, cx, cy);
-      ctx.restore();
-
-      const bw = 140;
-      const bh = 5;
-      const bx = cx - bw / 2;
-      const by = cy + 16;
-      ctx.fillStyle = 'rgba(255,255,255,0.12)';
-      ctx.fillRect(bx, by, bw, bh);
-      ctx.fillStyle = '#ffd54f';
-      ctx.fillRect(bx, by, bw * remainingRatio, bh);
-    }
-
-    const maxPop = Math.min(scorePopups.length, profile.maxScorePopups);
-    for (let i = 0; i < maxPop; i++) {
-      const sp = scorePopups[i];
-      const alpha = sp.timer / 60;
-      const sz = 14 + (1 - alpha) * 8;
-      ctx.font = `bold ${sz}px sans-serif`;
-      ctx.textAlign = 'center';
-      ctx.fillStyle = `rgba(255,215,0,${alpha})`;
-      ctx.fillText(sp.text, sp.x, sp.y - (60 - sp.timer) * 0.8);
+  destroy() {
+    this.canvas.removeEventListener('webglcontextlost', this.onLost);
+    const gl = this.gl;
+    if (!gl.isContextLost()) {
+      gl.deleteTexture(this.atlas);
+      gl.deleteTexture(this.bgTex);
+      gl.deleteBuffer(this.quad); gl.deleteBuffer(this.pBuf); gl.deleteBuffer(this.sBuf);
+      gl.getExtension('WEBGL_lose_context')?.loseContext();
     }
   }
 }
