@@ -1,85 +1,81 @@
 // ================================================================
-// Canvas2D renderer (fallback) — TODO: share textures/overlay with GPU paths
+// Canvas2D scene backend (fallback + reference look).
+// Uses the shared procedural texture set via pre-scaled sprites:
+//   pass 1 contact shadows, pass 2 rotated albedo, pass 3 unrotated
+//   world-space lighting layer — the same composite the GPU shaders do.
+// No per-particle save/restore or gradients; sprites are cached per scale.
 // ================================================================
 
-import { LEVELS, GAME_W, GAME_H, WALL_T, CL, CR, CB, CONTAINER_W, DANGER_Y, DROP_Y } from './constants';
-import { drawParticleIcon } from './textures';
-import type { Renderer, RenderState } from './types';
+import type { RenderState } from './types';
+import type { SceneBackend, View } from './overlay';
+import { SpriteCache, particleCellFor, lightClassFor, SHADOW_EXTENT, SHADOW_DX, SHADOW_DY } from './textures';
 
-export class Canvas2DRenderer implements Renderer {
+export class Canvas2DScene implements SceneBackend {
   readonly kind = 'canvas2d' as const;
-  private ctx: CanvasRenderingContext2D;
-  private scale = 1;
+  lost = false;
+  private view: View | null = null;
+  private bg: HTMLCanvasElement | null = null;
 
-  constructor(private canvas: HTMLCanvasElement) {
-    this.ctx = canvas.getContext('2d')!;
+  constructor(private ctx: CanvasRenderingContext2D, private sprites: SpriteCache) {}
+
+  resize(view: View, background: HTMLCanvasElement) {
+    this.view = view;
+    this.bg = background;
+    this.warming = true;
   }
 
-  resize(cssW: number, _cssH: number, dpr: number) {
-    const s = Math.max(0.5, Math.min(2, (cssW * Math.min(dpr, 2)) / GAME_W));
-    this.scale = s;
-    const w = Math.round(GAME_W * s);
-    const h = Math.round(GAME_H * s);
-    if (this.canvas.width !== w || this.canvas.height !== h) {
-      this.canvas.width = w;
-      this.canvas.height = h;
-    }
-  }
-
-  draw(s: RenderState) {
+  drawScene(s: RenderState) {
+    const v = this.view;
+    if (!v || !this.bg) return;
     const ctx = this.ctx;
-    ctx.setTransform(this.scale, 0, 0, this.scale, 0, 0);
-    ctx.fillStyle = '#0f0f23';
-    ctx.fillRect(0, 0, GAME_W, GAME_H);
-    ctx.fillStyle = '#151530';
-    ctx.fillRect(CL, 0, CONTAINER_W, GAME_H);
-    ctx.fillStyle = '#1e1e45';
-    ctx.fillRect(0, 0, WALL_T, GAME_H);
-    ctx.fillRect(CR, 0, WALL_T, GAME_H);
-    ctx.fillRect(0, CB, GAME_W, WALL_T);
+    const sp = this.sprites;
+    const set = sp.set;
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.globalAlpha = 1;
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.imageSmoothingEnabled = true;
+    ctx.drawImage(this.bg, 0, 0);
 
-    ctx.strokeStyle = `rgba(255,160,0,${0.6 + 0.4 * s.danger})`;
-    ctx.lineWidth = 5;
-    ctx.setLineDash([12, 6]);
-    ctx.beginPath();
-    ctx.moveTo(CL, DANGER_Y); ctx.lineTo(CR, DANGER_Y);
-    ctx.stroke();
-    ctx.setLineDash([]);
+    const sx = v.sx, sy = v.sy;
+    const n = s.count;
+    ctx.setTransform(sx, 0, 0, sy, 0, 0);
 
-    for (let i = 0; i < s.count; i++) {
-      ctx.save();
-      ctx.translate(s.px[i], s.py[i]);
-      ctx.rotate(s.angle[i]);
-      drawParticleIcon(ctx, s.level[i], 0, 0, s.radius[i]);
-      ctx.restore();
-    }
-
-    if (s.showForceChains) {
-      const c = s.contacts;
-      let maxF = 1;
-      for (let k = 0; k < c.count; k++) if (c.fn[k] > maxF) maxF = c.fn[k];
-      ctx.strokeStyle = 'rgba(255,60,30,0.8)';
-      for (let k = 0; k < c.count; k++) {
-        ctx.lineWidth = 1 + 8 * c.fn[k] / maxF;
-        ctx.beginPath();
-        ctx.moveTo(c.x1[k], c.y1[k]);
-        ctx.lineTo(c.x2[k], c.y2[k]);
-        ctx.stroke();
+    // 1. soft contact shadows (skipped only on the minimal tier)
+    if (s.profile.tier < 2) {
+      for (let i = 0; i < n; i++) {
+        const r = s.radius[i];
+        const img = sp.get(set.shadowCell, r, false);
+        const hs = r * SHADOW_EXTENT;
+        ctx.drawImage(img, s.px[i] + SHADOW_DX * r - hs, s.py[i] + SHADOW_DY * r - hs, hs * 2, hs * 2);
       }
     }
 
-    for (const p of s.popups) {
-      const a = 1 - p.age / p.life;
-      ctx.font = 'bold 20px sans-serif';
-      ctx.textAlign = 'center';
-      ctx.fillStyle = `rgba(255,215,0,${a})`;
-      ctx.fillText(p.text, p.x, p.y - p.age * 0.8);
+    // 2. per particle: rotated albedo, then the unrotated world-space
+    //    lighting layer (interleaved so overlaps stack like the GPU path)
+    const lightCells = set.lightCell;
+    for (let i = 0; i < n; i++) {
+      const r = s.radius[i];
+      const lv = s.level[i];
+      const x = s.px[i], y = s.py[i];
+      const ci = particleCellFor(set, lv, s.id[i]);
+      const img = sp.get(ci, r);
+      const hs = sp.halfSizeFor(ci, r);
+      const a = s.angle[i];
+      const c = Math.cos(a), sn = Math.sin(a);
+      ctx.setTransform(c * sx, sn * sy, -sn * sx, c * sy, x * sx, y * sy);
+      ctx.drawImage(img, -hs, -hs, hs * 2, hs * 2);
+      const li = lightCells[lightClassFor(lv)];
+      const lim = sp.get(li, r);
+      const hl = sp.halfSizeFor(li, r);
+      ctx.setTransform(sx, 0, 0, sy, x * sx, y * sy);
+      ctx.drawImage(lim, -hl, -hl, hl * 2, hl * 2);
     }
-
-    if (s.canDrop && !s.gameOver) {
-      const r = LEVELS[s.currentLevel].radius;
-      const cx = Math.max(CL + r + 2, Math.min(CR - r - 2, s.dropX));
-      drawParticleIcon(ctx, s.currentLevel, cx, DROP_Y, r);
-    }
+    ctx.setTransform(sx, 0, 0, sy, 0, 0);
+    // build upcoming sprites ahead of time (one per frame)
+    if (this.warming) this.warming = sp.prewarm();
   }
+
+  private warming = true;
+
+  destroy() { /* nothing owned */ }
 }

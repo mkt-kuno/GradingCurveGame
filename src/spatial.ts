@@ -1,153 +1,130 @@
 // ================================================================
-// Uniform Grid — allocation-free O(N) broad-phase collision detection
-// Fixed Int32Array backing stores; zero GC pressure during physics.
-// Neighbor candidates are visited in deterministic order, preserving
-// the Gauss-Seidel-like iteration behavior of the physics step.
+// Broad phase — incremental sort-and-sweep (SAP) along x.
+//
+// Why SAP instead of a uniform grid: radii range 22..231 (10x), so any
+// single cell size is wrong for one end of the spectrum (big stones span
+// dozens of cells; small cells waste memory, big cells test too many pairs).
+// SAP is size agnostic, needs O(N) memory, and because the sort order is
+// kept between rebuilds an insertion sort on the nearly sorted array is
+// ~O(N). The output is a candidate pair list (Verlet list) that the
+// physics reuses across many substeps.
+//
+// Allocation-free after warm-up: all buffers are typed arrays that only
+// grow (doubling) if a build ever needs more pair slots.
+// Deterministic: the output order depends only on the input state and the
+// previous order (itself a function of the state history).
 // ================================================================
 
-import { GAME_W, GAME_H } from './constants';
-
-const SLOTS_PER_CELL = 64;
-
-export class UniformGrid {
-  private invCell: number;
-  private cols: number;
-  private rows: number;
-  private counts: Int32Array;
-  private entries: Int32Array;
-
-  // Reusable query buffers (no allocation during physics)
-  private stamp = 0;
-  private seenStamp: Int32Array;
-  private pairI: Int32Array;
-  private pairJ: Int32Array;
+export class SweepAndPrune {
+  /** candidate pairs (i < j), valid after build() */
+  pairI: Int32Array;
+  pairJ: Int32Array;
   pairCount = 0;
-  private nearBuf: Int32Array;
-  nearCount = 0;
 
-  constructor(cellSize: number, maxParticles = 2048) {
-    this.invCell = 1 / cellSize;
-    this.cols = Math.ceil((GAME_W + cellSize * 2) / cellSize) + 2;
-    this.rows = Math.ceil((GAME_H + cellSize * 2) / cellSize) + 2;
-    this.counts = new Int32Array(this.cols * this.rows);
-    this.entries = new Int32Array(this.cols * this.rows * SLOTS_PER_CELL);
-    // Exact pair dedup needs n^2 keys; hard cap keeps memory bounded.
-    this.maxParticles = Math.min(maxParticles, 1024);
-    this.seenStamp = new Int32Array(this.maxParticles * this.maxParticles);
-    this.pairI = new Int32Array(maxParticles * 12);
-    this.pairJ = new Int32Array(maxParticles * 12);
-    this.nearBuf = new Int32Array(maxParticles);
+  private order: Int32Array;
+  private orderLen = 0;
+  private mark: Uint8Array;
+  private minX: Float64Array;
+  private maxX: Float64Array;
+  private minY: Float64Array;
+  private maxY: Float64Array;
+  private ext: Float64Array;
+
+  constructor(maxParticles: number, initialPairs = maxParticles * 8) {
+    this.order = new Int32Array(maxParticles);
+    this.mark = new Uint8Array(maxParticles);
+    this.minX = new Float64Array(maxParticles);
+    this.maxX = new Float64Array(maxParticles);
+    this.minY = new Float64Array(maxParticles);
+    this.maxY = new Float64Array(maxParticles);
+    this.ext = new Float64Array(maxParticles);
+    this.pairI = new Int32Array(initialPairs);
+    this.pairJ = new Int32Array(initialPairs);
   }
 
-  private maxParticles: number;
-
-  private cellIndex(cx: number, cy: number): number {
-    const gx = cx + 1 < 0 ? 0 : cx + 1 >= this.cols ? this.cols - 1 : cx + 1;
-    const gy = cy + 1 < 0 ? 0 : cy + 1 >= this.rows ? this.rows - 1 : cy + 1;
-    return gy * this.cols + gx;
+  /** Forget the previous sort order (e.g. after a world reset). */
+  reset() {
+    this.orderLen = 0;
+    this.pairCount = 0;
   }
 
-  build(px: Float32Array, py: Float32Array, pr: Float32Array, count: number) {
-    this.counts.fill(0);
-    for (let i = 0; i < count; i++) {
-      const x = px[i];
-      const y = py[i];
-      const r = pr[i];
-      const minCX = Math.floor((x - r) * this.invCell);
-      const maxCX = Math.floor((x + r) * this.invCell);
-      const minCY = Math.floor((y - r) * this.invCell);
-      const maxCY = Math.floor((y + r) * this.invCell);
-      for (let cy = minCY; cy <= maxCY; cy++) {
-        for (let cx = minCX; cx <= maxCX; cx++) {
-          const idx = this.cellIndex(cx, cy);
-          const slot = this.counts[idx];
-          if (slot < SLOTS_PER_CELL) {
-            this.entries[idx * SLOTS_PER_CELL + slot] = i;
-            this.counts[idx] = slot + 1;
-          }
-        }
-      }
-    }
+  private grow() {
+    const cap = this.pairI.length * 2;
+    const ni = new Int32Array(cap);
+    const nj = new Int32Array(cap);
+    ni.set(this.pairI);
+    nj.set(this.pairJ);
+    this.pairI = ni;
+    this.pairJ = nj;
   }
 
   /**
-   * Collect overlapping-or-nearby candidate pairs into pairI/pairJ.
-   * Deterministic order: ascending i, and ascending j within each i,
-   * because entries are inserted in ascending index order and the
-   * dedup stamp keeps only the first (smallest-cell) occurrence.
+   * Collect all pairs whose skin-inflated discs overlap:
+   *   |x_i - x_j| < (r_i + s_i) + (r_j + s_j)
+   * Returns the pair count (pairs in pairI/pairJ, i < j).
    */
-  collectPairs(px: Float32Array, py: Float32Array, pr: Float32Array, count: number): number {
-    this.pairCount = 0;
-    this.stamp++;
-    const seen = this.seenStamp;
-    const stamp = this.stamp;
-    for (let i = 0; i < count; i++) {
-      const x = px[i];
-      const y = py[i];
-      const r = pr[i];
-      const minCX = Math.floor((x - r) * this.invCell);
-      const maxCX = Math.floor((x + r) * this.invCell);
-      const minCY = Math.floor((y - r) * this.invCell);
-      const maxCY = Math.floor((y + r) * this.invCell);
-      for (let cy = minCY; cy <= maxCY; cy++) {
-        for (let cx = minCX; cx <= maxCX; cx++) {
-          const idx = this.cellIndex(cx, cy);
-          const base = idx * SLOTS_PER_CELL;
-          const n = this.counts[idx];
-          for (let e = 0; e < n; e++) {
-            const j = this.entries[base + e];
-            if (j <= i) continue;
-            const key = i * count + j;
-            if (seen[key] === stamp) continue;
-            seen[key] = stamp;
-            const dx = px[j] - x;
-            const dy = py[j] - y;
-            const minDist = r + pr[j];
-            if (dx * dx + dy * dy < minDist * minDist) {
-              this.pairI[this.pairCount] = i;
-              this.pairJ[this.pairCount] = j;
-              this.pairCount++;
-            }
-          }
-        }
-      }
-    }
-    return this.pairCount;
-  }
-
-  getPairI(k: number): number { return this.pairI[k]; }
-  getPairJ(k: number): number { return this.pairJ[k]; }
-
-  /** Indices of particles whose cell range overlaps particle `index`. */
-  collectNearby(
+  build(
     px: Float32Array, py: Float32Array, pr: Float32Array,
-    count: number, index: number, extraRadius = 0,
+    skin: Float64Array, count: number,
   ): number {
-    this.nearCount = 0;
-    this.stamp++;
-    const stamp = this.stamp;
-    const x = px[index];
-    const y = py[index];
-    const reach = pr[index] + extraRadius;
-    const minCX = Math.floor((x - reach) * this.invCell);
-    const maxCX = Math.floor((x + reach) * this.invCell);
-    const minCY = Math.floor((y - reach) * this.invCell);
-    const maxCY = Math.floor((y + reach) * this.invCell);
-    for (let cy = minCY; cy <= maxCY; cy++) {
-      for (let cx = minCX; cx <= maxCX; cx++) {
-        const idx = this.cellIndex(cx, cy);
-        const base = idx * SLOTS_PER_CELL;
-        const n = this.counts[idx];
-        for (let e = 0; e < n; e++) {
-          const j = this.entries[base + e];
-          if (j === index || this.seenStamp[j] === stamp) continue;
-          this.seenStamp[j] = stamp;
-          this.nearBuf[this.nearCount++] = j;
-        }
+    const order = this.order;
+    const mark = this.mark;
+    const minX = this.minX, maxX = this.maxX, minY = this.minY, maxY = this.maxY, ext = this.ext;
+
+    for (let i = 0; i < count; i++) {
+      const e = pr[i] + skin[i];
+      const x = px[i], y = py[i];
+      ext[i] = e;
+      minX[i] = x - e; maxX[i] = x + e;
+      minY[i] = y - e; maxY[i] = y + e;
+      mark[i] = 0;
+    }
+
+    // Keep the previous order (minus removed slots), append new indices.
+    let n = 0;
+    for (let a = 0; a < this.orderLen; a++) {
+      const i = order[a];
+      if (i < count && mark[i] === 0) { mark[i] = 1; order[n++] = i; }
+    }
+    for (let i = 0; i < count; i++) {
+      if (mark[i] === 0) { mark[i] = 1; order[n++] = i; }
+    }
+    this.orderLen = n;
+
+    // Insertion sort by minX (nearly sorted between rebuilds -> ~O(N)).
+    for (let a = 1; a < n; a++) {
+      const i = order[a];
+      const key = minX[i];
+      let b = a - 1;
+      while (b >= 0 && minX[order[b]] > key) {
+        order[b + 1] = order[b];
+        b--;
+      }
+      order[b + 1] = i;
+    }
+
+    // Sweep.
+    let pc = 0;
+    for (let a = 0; a < n; a++) {
+      const i = order[a];
+      const xEnd = maxX[i];
+      const y0 = minY[i], y1 = maxY[i];
+      const xi = px[i], yi = py[i], ei = ext[i];
+      for (let b = a + 1; b < n; b++) {
+        const j = order[b];
+        if (minX[j] > xEnd) break;
+        if (minY[j] > y1 || maxY[j] < y0) continue;
+        const dx = px[j] - xi;
+        const dy = py[j] - yi;
+        const rr = ei + ext[j];
+        if (!(dx * dx + dy * dy < rr * rr)) continue;
+        if (pc >= this.pairI.length) this.grow();
+        if (i < j) { this.pairI[pc] = i; this.pairJ[pc] = j; }
+        else { this.pairI[pc] = j; this.pairJ[pc] = i; }
+        pc++;
       }
     }
-    return this.nearCount;
+    this.pairCount = pc;
+    return pc;
   }
-
-  getNearby(k: number): number { return this.nearBuf[k]; }
 }

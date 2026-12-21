@@ -1,10 +1,12 @@
 {
   "name": "grading-game",
-  "version": "3.8.0",
+  "version": "3.9.0",
   "scripts": {
     "build": "bun build src/game.ts --outfile dist/game.js --target browser && bun run scripts/build.ts",
     "serve": "bun run server.ts",
-    "dev": "bun run build && bun run serve"
+    "dev": "bun run build && bun run serve",
+    "bench": "bun run scripts/bench-physics.ts",
+    "typecheck": "tsc --noEmit -p ."
   },
   "dependencies": {
     "workbox-window": "^7.4.1"

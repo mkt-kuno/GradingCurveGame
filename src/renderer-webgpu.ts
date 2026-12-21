@@ -1,522 +1,381 @@
 // ================================================================
-// WebGPU Renderer — instanced particles + instanced additive
-// Force Chains & glow effects. Text & overlays on a Canvas2D overlay.
+// WebGPU scene backend. Same look as WebGL/Canvas2D: background texture,
+// instanced soft contact shadows and textured particles from the shared
+// procedural atlas (CPU mip chain — WebGPU has no generateMipmap).
+//
+// Creation validates everything (shader compilation info + a validation
+// error scope around pipeline/resource creation) BEFORE the canvas gets a
+// 'webgpu' context, so a failure leaves the surface reusable for WebGL.
+// device.lost marks the backend `lost`; renderer.ts swaps in WebGL.
 // ================================================================
 
+import { GAME_W, GAME_H } from './constants';
+import type { RenderState } from './types';
+import type { SceneBackend, View } from './overlay';
 import {
-  LEVELS, GAME_W, GAME_H, WALL_T, CL, CR, CB, DANGER_Y, DROP_Y, COMBO_TIMEOUT_STEPS,
-  ContactVis, getForceColor, getForceRadius,
-} from './constants';
+  getTextureSet, packParticleInstances, packShadowInstances,
+  PARTICLE_FLOATS, SHADOW_FLOATS, ATLAS_SIZE, COARSE_MIP_START, type TextureSet,
+} from './textures';
 
-interface Effect { x: number; y: number; r: number; alpha: number; color: string; }
-interface ScorePopup { x: number; y: number; text: string; timer: number; }
-interface RenderProfile {
-  forceChainStride: number;
-  effectiveForceChains: boolean;
-  drawParticleLabels: boolean;
-  minLabelRadius: number;
-  maxScorePopups: number;
-  showDropGuide: boolean;
-}
+const MAX_INST = 1024;
 
-function hexToRGB(hex: string): [number, number, number] {
-  const n = parseInt(hex.slice(1), 16);
-  return [(n >> 16) / 255, ((n >> 8) & 0xFF) / 255, (n & 0xFF) / 255];
-}
+const WGSL = /* wgsl */ `
+struct U { xf: vec4f };
+@group(0) @binding(0) var<uniform> u: U;
+@group(0) @binding(1) var samp: sampler;
+@group(0) @binding(2) var tex: texture_2d<f32>;
 
-// Precomputed per-level colors (f32) — no per-frame parsing
-const LEVEL_FILL = new Float32Array(LEVELS.length * 3);
-const LEVEL_STROKE = new Float32Array(LEVELS.length * 3);
-for (let i = 0; i < LEVELS.length; i++) {
-  const [r, g, b] = hexToRGB(LEVELS[i].color);
-  const [sr, sg, sb] = hexToRGB(LEVELS[i].strokeColor);
-  LEVEL_FILL[i * 3] = r; LEVEL_FILL[i * 3 + 1] = g; LEVEL_FILL[i * 3 + 2] = b;
-  LEVEL_STROKE[i * 3] = sr; LEVEL_STROKE[i * 3 + 1] = sg; LEVEL_STROKE[i * 3 + 2] = sb;
-}
-
-const PARTICLE_WGSL = `
-struct VertexOut {
-  @builtin(position) position: vec4<f32>,
-  @location(0) uv: vec2<f32>,
-  @location(1) color: vec3<f32>,
-  @location(2) strokeColor: vec3<f32>,
-  @location(3) radius: f32,
-  @location(4) level: f32,
-}
-
-@vertex
-fn vs_main(
-  @location(0) pos: vec2<f32>,
-  @location(1) offset: vec2<f32>,
-  @location(2) radius: f32,
-  @location(3) angle: f32,
-  @location(4) color: vec3<f32>,
-  @location(5) strokeColor: vec3<f32>,
-  @location(6) level: f32,
-) -> VertexOut {
-  var out: VertexOut;
-  let c = cos(angle);
-  let s = sin(angle);
-  let rot = vec2<f32>(pos.x * c - pos.y * s, pos.x * s + pos.y * c);
-  let world = rot * radius + offset;
-  let clip = (world / vec2<f32>(${GAME_W}.0, ${GAME_H}.0)) * 2.0 - 1.0;
-  out.position = vec4<f32>(clip.x, -clip.y, 0.0, 1.0);
-  out.uv = pos;
-  out.color = color;
-  out.strokeColor = strokeColor;
-  out.radius = radius;
-  out.level = level;
-  return out;
-}
-
-fn hash(n: f32) -> f32 {
-  return fract(sin(n) * 43758.5453123);
-}
-
-@fragment
-fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
-  let dist = length(in.uv);
-  if (dist > 1.0) { discard; }
-  let sw = 2.0 / in.radius;
-  if (dist > 1.0 - sw) {
-    return vec4<f32>(in.strokeColor, 1.0);
-  }
-  let lightC = min(in.color + vec3<f32>(0.137), vec3<f32>(1.0));
-  let ld = length(in.uv - vec2<f32>(-0.25, -0.25));
-  let t = smoothstep(0.05, 1.0, ld);
-  var gc = mix(lightC, in.color, t);
-  let li = i32(in.level + 0.5);
-  let dc = min(li * 6 + 4, 27);
-  for (var i = 0; i < 27; i++) {
-    if (i >= dc) { break; }
-    let seed = in.level * 54321.0 + 7.0 + f32(i) * 1337.0;
-    let dx = hash(seed) * 2.0 - 1.0;
-    let dy = hash(seed + 1.0) * 2.0 - 1.0;
-    if (dx*dx + dy*dy < 0.49) {
-      let d = length(in.uv - vec2<f32>(dx * 0.7, dy * 0.7));
-      if (d < 0.05) { gc = mix(gc, in.strokeColor * 0.5, 0.3); }
-    }
-  }
-  return vec4<f32>(gc, 1.0);
-}
-`;
-
-// Additive glow — unit quad, radial falloff with high-intensity hot core (contact points & effects)
-const GLOW_WGSL = `
-struct VertexOut {
-  @builtin(position) position: vec4<f32>,
-  @location(0) uv: vec2<f32>,
-  @location(1) color: vec3<f32>,
-  @location(2) alpha: f32,
-}
-
-@vertex
-fn vs_main(
-  @location(0) pos: vec2<f32>,
-  @location(1) offset: vec2<f32>,
-  @location(2) radius: f32,
-  @location(3) color: vec3<f32>,
-  @location(4) alpha: f32,
-) -> VertexOut {
-  var out: VertexOut;
-  let world = pos * radius + offset;
-  let clip = (world / vec2<f32>(${GAME_W}.0, ${GAME_H}.0)) * 2.0 - 1.0;
-  out.position = vec4<f32>(clip.x, -clip.y, 0.0, 1.0);
-  out.uv = pos;
-  out.color = color;
-  out.alpha = alpha;
-  return out;
-}
-
-@fragment
-fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
-  let d = length(in.uv);
-  if (d > 1.0) { discard; }
-  let fall = (1.0 - d) * (1.0 - d);
-  let core = max(0.0, 1.0 - d * 2.8);
-  let rgb = mix(in.color, vec3<f32>(1.0, 0.95, 0.8), core * 0.75);
-  return vec4<f32>(rgb * fall * in.alpha, fall * in.alpha);
-}
-`;
-
-const GPU_BUFFER_USAGE_VERTEX = 0x0020;
-const GPU_BUFFER_USAGE_COPY_DST = 0x0008;
-
-const ADDITIVE_BLEND: GPUBlendState = {
-  color: { srcFactor: 'src-alpha', dstFactor: 'one' },
-  alpha: { srcFactor: 'one', dstFactor: 'one' },
+struct PO {
+  @builtin(position) pos: vec4f,
+  @location(0) alb: vec2f,
+  @location(1) lit: vec2f,
+  @location(2) c: vec2f,
+  @location(3) rpx: f32,
 };
 
-export class WebGPURenderer {
-  device: GPUDevice;
-  context: GPUCanvasContext;
-  pipeline: GPURenderPipeline;
-  glowPipeline: GPURenderPipeline;
-  quadBuffer: GPUBuffer;
-  instanceBuffer: GPUBuffer;
-  glowInstanceBuffer: GPUBuffer;
-  overlayCanvas: HTMLCanvasElement;
-  overlayCtx: CanvasRenderingContext2D;
-  maxInst = 512;
-  maxGlowInst = 2048;
+@vertex fn vs_particle(@location(0) corner: vec2f, @location(1) a: vec4f, @location(2) b: vec3f, @location(3) l: vec3f) -> PO {
+  var o: PO;
+  let rpx = a.z * u.xf.z;
+  let c = corner * (1.0 + 1.5 / max(rpx, 1.0));
+  let w = a.xy + c * a.z;
+  o.pos = vec4f(w.x * u.xf.x - 1.0, 1.0 - w.y * u.xf.y, 0.0, 1.0);
+  let cs = cos(a.w);
+  let sn = sin(a.w);
+  let rc = vec2f(c.x * cs + c.y * sn, -c.x * sn + c.y * cs);
+  o.alb = b.xy + rc * b.z;
+  o.lit = l.xy + c * l.z;
+  o.c = c;
+  o.rpx = rpx;
+  return o;
+}
 
-  constructor(canvas: HTMLCanvasElement, device: GPUDevice) {
-    this.device = device;
-    this.context = canvas.getContext('webgpu') as unknown as GPUCanvasContext;
-    this.context.configure({ device, format: 'rgba8unorm', alphaMode: 'premultiplied' });
+@fragment fn fs_particle(i: PO) -> @location(0) vec4f {
+  let alb = textureSample(tex, samp, i.alb).rgb;
+  let L = textureSample(tex, samp, i.lit);
+  let cov = clamp((1.0 - length(i.c)) * i.rpx + 0.5, 0.0, 1.0);
+  let col = alb * (1.0 - L.a) + L.rgb;
+  return vec4f(col * cov, cov);
+}
 
-    // Unit quad for particles, glows, and force-chain beams
-    const quad = new Float32Array([-1, -1, 1, -1, -1, 1, -1, 1, 1, -1, 1, 1]);
-    this.quadBuffer = device.createBuffer({
-      size: quad.byteLength,
-      usage: GPU_BUFFER_USAGE_VERTEX,
-      mappedAtCreation: true,
+struct SO {
+  @builtin(position) pos: vec4f,
+  @location(0) uv: vec2f,
+  @location(1) a: f32,
+};
+
+@vertex fn vs_sprite(@location(0) corner: vec2f, @location(1) a: vec4f, @location(2) b: vec3f) -> SO {
+  var o: SO;
+  let w = a.xy + corner * a.z;
+  o.pos = vec4f(w.x * u.xf.x - 1.0, 1.0 - w.y * u.xf.y, 0.0, 1.0);
+  o.uv = b.xy + corner * b.z;
+  o.a = a.w;
+  return o;
+}
+
+@fragment fn fs_sprite(i: SO) -> @location(0) vec4f {
+  return textureSample(tex, samp, i.uv) * i.a;
+}
+
+struct BO {
+  @builtin(position) pos: vec4f,
+  @location(0) uv: vec2f,
+};
+
+@vertex fn vs_bg(@location(0) corner: vec2f) -> BO {
+  var o: BO;
+  o.pos = vec4f(corner, 0.0, 1.0);
+  o.uv = vec2f(corner.x * 0.5 + 0.5, 0.5 - corner.y * 0.5);
+  return o;
+}
+
+@fragment fn fs_bg(i: BO) -> @location(0) vec4f {
+  return textureSample(tex, samp, i.uv);
+}
+`;
+
+/** Reject if a promise does not settle in time (a hung driver must not block start-up). */
+function withTimeout<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const t = setTimeout(() => reject(new Error(what + ' timed out')), ms);
+    p.then((v) => { clearTimeout(t); resolve(v); }, (e) => { clearTimeout(t); reject(e); });
+  });
+}
+
+// GPUBufferUsage / GPUTextureUsage flags as literals (globals may be absent)
+const BU_VERTEX = 0x20, BU_UNIFORM = 0x40, BU_COPY_DST = 0x08;
+const TU_COPY_DST = 0x02, TU_TEXTURE_BINDING = 0x04, TU_RENDER_ATTACHMENT = 0x10;
+
+export class WebGPUScene implements SceneBackend {
+  readonly kind = 'webgpu' as const;
+  lost = false;
+  private ctx: GPUCanvasContext | null = null;
+  private set: TextureSet = getTextureSet();
+  private uploaded = 0;
+  private coarseUploaded = -1;
+  private pData = new Float32Array(MAX_INST * PARTICLE_FLOATS);
+  private sData = new Float32Array(MAX_INST * SHADOW_FLOATS);
+  private uData = new Float32Array(4);
+  private bgTex: GPUTexture | null = null;
+  private bgGroup: GPUBindGroup | null = null;
+  private view: View | null = null;
+  private passDesc: GPURenderPassDescriptor;
+  private colorAtt: GPURenderPassColorAttachment;
+
+  private constructor(
+    private canvas: HTMLCanvasElement,
+    private device: GPUDevice,
+    private format: GPUTextureFormat,
+    private pParticle: GPURenderPipeline,
+    private pSprite: GPURenderPipeline,
+    private pBg: GPURenderPipeline,
+    private layout: GPUBindGroupLayout,
+    private sampler: GPUSampler,
+    private bgSampler: GPUSampler,
+    private atlas: GPUTexture,
+    private atlasGroup: GPUBindGroup,
+    private uBuf: GPUBuffer,
+    private quad: GPUBuffer,
+    private pBuf: GPUBuffer,
+    private sBuf: GPUBuffer,
+  ) {
+    this.colorAtt = {
+      view: undefined as unknown as GPUTextureView,
+      clearValue: { r: 0.04, g: 0.06, b: 0.11, a: 1 },
+      loadOp: 'clear',
+      storeOp: 'store',
+    };
+    this.passDesc = { colorAttachments: [this.colorAtt] };
+    device.lost.then((info) => {
+      console.warn('[render] WebGPU device lost:', info.reason, info.message);
+      this.lost = true;
     });
-    new Float32Array(this.quadBuffer.getMappedRange()).set(quad);
-    this.quadBuffer.unmap();
+  }
 
-    this.instanceBuffer = this.createInstanceBuffer(this.maxInst);
-    this.glowInstanceBuffer = this.createGlowBuffer(this.maxGlowInst);
+  /** Create and fully validate a WebGPU backend; throws on any failure. */
+  static async create(canvas: HTMLCanvasElement): Promise<WebGPUScene> {
+    const gpu = (navigator as Navigator & { gpu?: GPU }).gpu;
+    if (!gpu) throw new Error('navigator.gpu missing');
+    const adapter = await withTimeout(gpu.requestAdapter({ powerPreference: 'high-performance' }), 2500, 'requestAdapter');
+    if (!adapter) throw new Error('no WebGPU adapter');
+    const device = await withTimeout(adapter.requestDevice(), 2500, 'requestDevice');
+    const format = gpu.getPreferredCanvasFormat();
+    device.pushErrorScope('validation');
+    device.pushErrorScope('out-of-memory');
 
-    const shaderModule = device.createShaderModule({ code: PARTICLE_WGSL });
-    const glowModule = device.createShaderModule({ code: GLOW_WGSL });
+    const module = device.createShaderModule({ code: WGSL });
+    const info = await module.getCompilationInfo();
+    const errs = info.messages.filter(m => m.type === 'error');
+    if (errs.length) {
+      await device.popErrorScope(); await device.popErrorScope();
+      device.destroy();
+      throw new Error('WGSL: ' + errs.map(m => `${m.lineNum}:${m.linePos} ${m.message}`).join('; '));
+    }
 
-    this.pipeline = device.createRenderPipeline({
-      layout: 'auto',
+    const layout = device.createBindGroupLayout({
+      entries: [
+        { binding: 0, visibility: 1 | 2, buffer: { type: 'uniform' } },
+        { binding: 1, visibility: 2, sampler: { type: 'filtering' } },
+        { binding: 2, visibility: 2, texture: { sampleType: 'float' } },
+      ],
+    });
+    const pl = device.createPipelineLayout({ bindGroupLayouts: [layout] });
+    const blend: GPUBlendState = {
+      color: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha' },
+      alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha' },
+    };
+    const quadLayout: GPUVertexBufferLayout = { arrayStride: 8, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x2' }] };
+    const pParticle = device.createRenderPipeline({
+      layout: pl,
       vertex: {
-        module: shaderModule,
-        entryPoint: 'vs_main',
-        buffers: [
-          { arrayStride: 8, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x2' }] },
-          {
-            arrayStride: 44,
-            stepMode: 'instance',
-            attributes: [
-              { shaderLocation: 1, offset: 0, format: 'float32x2' },
-              { shaderLocation: 2, offset: 8, format: 'float32' },
-              { shaderLocation: 3, offset: 12, format: 'float32' },
-              { shaderLocation: 4, offset: 16, format: 'float32x3' },
-              { shaderLocation: 5, offset: 28, format: 'float32x3' },
-              { shaderLocation: 6, offset: 40, format: 'float32' },
-            ],
-          },
-        ],
-      },
-      fragment: {
-        module: shaderModule,
-        entryPoint: 'fs_main',
-        targets: [{
-          format: 'rgba8unorm',
-          blend: {
-            color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha' },
-            alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha' },
-          },
+        module, entryPoint: 'vs_particle',
+        buffers: [quadLayout, {
+          arrayStride: PARTICLE_FLOATS * 4, stepMode: 'instance',
+          attributes: [
+            { shaderLocation: 1, offset: 0, format: 'float32x4' },
+            { shaderLocation: 2, offset: 16, format: 'float32x3' },
+            { shaderLocation: 3, offset: 28, format: 'float32x3' },
+          ],
         }],
       },
+      fragment: { module, entryPoint: 'fs_particle', targets: [{ format, blend }] },
       primitive: { topology: 'triangle-list' },
     });
-
-    this.glowPipeline = device.createRenderPipeline({
-      layout: 'auto',
+    const pSprite = device.createRenderPipeline({
+      layout: pl,
       vertex: {
-        module: glowModule,
-        entryPoint: 'vs_main',
-        buffers: [
-          { arrayStride: 8, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x2' }] },
-          {
-            arrayStride: 28,
-            stepMode: 'instance',
-            attributes: [
-              { shaderLocation: 1, offset: 0, format: 'float32x2' }, // offset (x, y)
-              { shaderLocation: 2, offset: 8, format: 'float32' },   // radius
-              { shaderLocation: 3, offset: 12, format: 'float32x3' }, // color (r, g, b)
-              { shaderLocation: 4, offset: 24, format: 'float32' },  // alpha
-            ],
-          },
-        ],
+        module, entryPoint: 'vs_sprite',
+        buffers: [quadLayout, {
+          arrayStride: SHADOW_FLOATS * 4, stepMode: 'instance',
+          attributes: [
+            { shaderLocation: 1, offset: 0, format: 'float32x4' },
+            { shaderLocation: 2, offset: 16, format: 'float32x3' },
+          ],
+        }],
       },
-      fragment: {
-        module: glowModule,
-        entryPoint: 'fs_main',
-        targets: [{ format: 'rgba8unorm', blend: ADDITIVE_BLEND }],
-      },
+      fragment: { module, entryPoint: 'fs_sprite', targets: [{ format, blend }] },
+      primitive: { topology: 'triangle-list' },
+    });
+    const pBg = device.createRenderPipeline({
+      layout: pl,
+      vertex: { module, entryPoint: 'vs_bg', buffers: [quadLayout] },
+      fragment: { module, entryPoint: 'fs_bg', targets: [{ format }] },
       primitive: { topology: 'triangle-list' },
     });
 
-    // Overlay canvas for text
-    this.overlayCanvas = document.createElement('canvas');
-    this.overlayCanvas.width = GAME_W;
-    this.overlayCanvas.height = GAME_H;
-    this.overlayCanvas.style.cssText = 'position:absolute;top:0;left:0;width:100%;height:100%;pointer-events:none;border-radius:12px;z-index:10';
-    this.overlayCtx = this.overlayCanvas.getContext('2d')!;
-    document.getElementById('game-section')!.style.position = 'relative';
-    document.getElementById('game-section')!.appendChild(this.overlayCanvas);
+    const sampler = device.createSampler({
+      magFilter: 'linear', minFilter: 'linear', mipmapFilter: 'linear',
+      addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge',
+    });
+    const bgSampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear' });
+
+    const set = getTextureSet();
+    const atlas = device.createTexture({
+      size: [ATLAS_SIZE, ATLAS_SIZE], format: 'rgba8unorm', mipLevelCount: set.mipCount,
+      usage: TU_TEXTURE_BINDING | TU_COPY_DST,
+    });
+    for (let m = 0; m < set.mipCount; m++) {
+      const s = ATLAS_SIZE >> m;
+      device.queue.writeTexture({ texture: atlas, mipLevel: m }, set.mips[m], { bytesPerRow: s * 4, rowsPerImage: s }, [s, s]);
+    }
+
+    const uBuf = device.createBuffer({ size: 16, usage: BU_UNIFORM | BU_COPY_DST });
+    const atlasGroup = device.createBindGroup({
+      layout,
+      entries: [
+        { binding: 0, resource: { buffer: uBuf } },
+        { binding: 1, resource: sampler },
+        { binding: 2, resource: atlas.createView() },
+      ],
+    });
+    const quadData = new Float32Array([-1, -1, 1, -1, -1, 1, -1, 1, 1, -1, 1, 1]);
+    const quad = device.createBuffer({ size: quadData.byteLength, usage: BU_VERTEX | BU_COPY_DST });
+    device.queue.writeBuffer(quad, 0, quadData);
+    const pBuf = device.createBuffer({ size: MAX_INST * PARTICLE_FLOATS * 4, usage: BU_VERTEX | BU_COPY_DST });
+    const sBuf = device.createBuffer({ size: MAX_INST * SHADOW_FLOATS * 4, usage: BU_VERTEX | BU_COPY_DST });
+
+    const oom = await device.popErrorScope();
+    const val = await device.popErrorScope();
+    if (oom || val) {
+      device.destroy();
+      throw new Error('WebGPU validation: ' + (val ?? oom)!.message);
+    }
+
+    const ctx = canvas.getContext('webgpu') as GPUCanvasContext | null;
+    if (!ctx) { device.destroy(); throw new Error('webgpu canvas context unavailable'); }
+    ctx.configure({ device, format, alphaMode: 'opaque' });
+
+    const scene = new WebGPUScene(canvas, device, format, pParticle, pSprite, pBg, layout, sampler, bgSampler, atlas, atlasGroup, uBuf, quad, pBuf, sBuf);
+    scene.ctx = ctx;
+    scene.uploaded = set.readyOrder.length;
+    scene.coarseUploaded = set.coarseVersion;
+    device.addEventListener('uncapturederror', (e) => {
+      console.warn('[render] WebGPU error:', (e as GPUUncapturedErrorEvent).error.message);
+    });
+    return scene;
   }
 
-  private createInstanceBuffer(maxInst: number): GPUBuffer {
-    return this.device.createBuffer({
-      size: maxInst * 11 * 4,
-      usage: GPU_BUFFER_USAGE_VERTEX | GPU_BUFFER_USAGE_COPY_DST,
+  resize(view: View, background: HTMLCanvasElement) {
+    this.view = view;
+    if (this.canvas.width !== view.w || this.canvas.height !== view.h) {
+      this.canvas.width = view.w;
+      this.canvas.height = view.h;
+    }
+    if (this.lost) return;
+    const d = this.device;
+    this.bgTex?.destroy();
+    this.bgTex = d.createTexture({
+      size: [background.width, background.height], format: 'rgba8unorm',
+      usage: TU_TEXTURE_BINDING | TU_COPY_DST | TU_RENDER_ATTACHMENT,
+    });
+    d.queue.copyExternalImageToTexture({ source: background }, { texture: this.bgTex }, [background.width, background.height]);
+    this.bgGroup = d.createBindGroup({
+      layout: this.layout,
+      entries: [
+        { binding: 0, resource: { buffer: this.uBuf } },
+        { binding: 1, resource: this.bgSampler },
+        { binding: 2, resource: this.bgTex.createView() },
+      ],
     });
   }
 
-  private createGlowBuffer(maxInst: number): GPUBuffer {
-    return this.device.createBuffer({
-      size: maxInst * 7 * 4,
-      usage: GPU_BUFFER_USAGE_VERTEX | GPU_BUFFER_USAGE_COPY_DST,
-    });
-  }
-
-  private ensureInstanceCapacity(count: number) {
-    if (count <= this.maxInst) return;
-    let next = this.maxInst;
-    while (next < count) next *= 2;
-    this.instanceBuffer.destroy();
-    this.maxInst = next;
-    this.instanceBuffer = this.createInstanceBuffer(this.maxInst);
-  }
-
-  private ensureGlowCapacity(count: number) {
-    if (count <= this.maxGlowInst) return;
-    let next = this.maxGlowInst;
-    while (next < count) next *= 2;
-    this.glowInstanceBuffer.destroy();
-    this.maxGlowInst = next;
-    this.glowInstanceBuffer = this.createGlowBuffer(this.maxGlowInst);
-  }
-
-  drawFrame(
-    pCount: number,
-    px: Float32Array, py: Float32Array, pRadius: Float32Array,
-    pAngle: Float32Array, pLevel: Int32Array,
-    contactVis: ContactVis[], contactVisLen: number,
-    effects: Effect[],
-    scorePopups: ScorePopup[],
-    comboCount: number,
-    comboTimer: number,
-    currentLevel: number,
-    dropX: number,
-    canDrop: boolean,
-    gameOver: boolean,
-    contactModel: string,
-    showForceChains: boolean,
-    dangerAlpha: number,
-    time: number,
-    profile: RenderProfile,
-  ) {
-    const device = this.device;
-    const ctx = this.overlayCtx;
-
-    const showPreview = !gameOver && canDrop;
-    const instCount = pCount + (showPreview ? 1 : 0);
-    this.ensureInstanceCapacity(instCount);
-
-    const inst = new Float32Array(instCount * 11);
-    for (let i = 0; i < pCount; i++) {
-      const lv = pLevel[i];
-      const o = i * 11;
-      inst[o] = px[i]; inst[o + 1] = py[i]; inst[o + 2] = pRadius[i];
-      inst[o + 3] = pAngle[i];
-      inst[o + 4] = LEVEL_FILL[lv * 3]; inst[o + 5] = LEVEL_FILL[lv * 3 + 1]; inst[o + 6] = LEVEL_FILL[lv * 3 + 2];
-      inst[o + 7] = LEVEL_STROKE[lv * 3]; inst[o + 8] = LEVEL_STROKE[lv * 3 + 1]; inst[o + 9] = LEVEL_STROKE[lv * 3 + 2];
-      inst[o + 10] = lv;
-    }
-    let previewX = 0;
-    if (showPreview) {
-      const r = LEVELS[currentLevel].radius;
-      previewX = Math.max(CL + r + 2, Math.min(CR - r - 2, dropX));
-      const o = pCount * 11;
-      inst[o] = previewX; inst[o + 1] = DROP_Y; inst[o + 2] = r;
-      inst[o + 3] = 0;
-      inst[o + 4] = LEVEL_FILL[currentLevel * 3]; inst[o + 5] = LEVEL_FILL[currentLevel * 3 + 1]; inst[o + 6] = LEVEL_FILL[currentLevel * 3 + 2];
-      inst[o + 7] = LEVEL_STROKE[currentLevel * 3]; inst[o + 8] = LEVEL_STROKE[currentLevel * 3 + 1]; inst[o + 9] = LEVEL_STROKE[currentLevel * 3 + 2];
-      inst[o + 10] = currentLevel;
-    }
-    device.queue.writeBuffer(this.instanceBuffer, 0, inst);
-
-    // Glow instances: Vivid red contact sparks + effect rings
-    const chainsOn = showForceChains && profile.effectiveForceChains && contactVisLen > 0;
-    const stride = Math.max(1, profile.forceChainStride);
-    let glowCount = 0;
-    if (chainsOn) {
-      glowCount += Math.ceil(contactVisLen / stride);
-    }
-    glowCount += effects.length;
-    this.ensureGlowCapacity(glowCount);
-    const glow = new Float32Array(Math.max(glowCount, 1) * 7);
-    let gi = 0;
-
-    if (chainsOn) {
-      let maxF = 1;
-      for (let i = 0; i < contactVisLen; i += stride) {
-        if (contactVis[i].force > maxF) maxF = contactVis[i].force;
-      }
-      const invMax = 1 / maxF;
-
-      for (let i = 0; i < contactVisLen; i += stride) {
-        const c = contactVis[i];
-        const t = Math.min(c.force * invMax, 1);
-        const col = getForceColor(t);
-        const sparkR = getForceRadius(t);
-
-        const so = gi * 7;
-        glow[so] = c.x;
-        glow[so + 1] = c.y;
-        glow[so + 2] = sparkR;
-        glow[so + 3] = col[0];
-        glow[so + 4] = col[1];
-        glow[so + 5] = col[2];
-        glow[so + 6] = 0.55 + t * 0.45; // alpha
-        gi++;
+  private syncAtlas() {
+    const set = this.set;
+    if (this.uploaded >= set.readyOrder.length && this.coarseUploaded === set.coarseVersion) return;
+    const q = this.device.queue;
+    while (this.uploaded < set.readyOrder.length) {
+      const c = set.cells[set.readyOrder[this.uploaded++]];
+      for (let m = 0; m < set.mipCount; m++) {
+        const sm = c.s >> m;
+        if (sm < 1) break;
+        const aw = ATLAS_SIZE >> m;
+        q.writeTexture(
+          { texture: this.atlas, mipLevel: m, origin: [c.x >> m, c.y >> m] },
+          set.mips[m],
+          { offset: (((c.y >> m) * aw) + (c.x >> m)) * 4, bytesPerRow: aw * 4 },
+          [sm, sm],
+        );
       }
     }
+    if (this.coarseUploaded !== set.coarseVersion) {
+      this.coarseUploaded = set.coarseVersion;
+      for (let m = COARSE_MIP_START; m < set.mipCount; m++) {
+        const s = ATLAS_SIZE >> m;
+        q.writeTexture({ texture: this.atlas, mipLevel: m }, set.mips[m], { bytesPerRow: s * 4 }, [s, s]);
+      }
+    }
+  }
 
-    for (const e of effects) {
-      const c = hexToRGB(e.color);
-      const o = gi * 7;
-      glow[o] = e.x;
-      glow[o + 1] = e.y;
-      glow[o + 2] = e.r * 1.4;
-      glow[o + 3] = c[0];
-      glow[o + 4] = c[1];
-      glow[o + 5] = c[2];
-      glow[o + 6] = e.alpha * 0.5;
-      gi++;
+  drawScene(s: RenderState) {
+    const v = this.view;
+    if (!v || this.lost || !this.ctx || !this.bgGroup) return;
+    this.syncAtlas();
+    const d = this.device;
+    const q = d.queue;
+    this.uData[0] = 2 / GAME_W; this.uData[1] = 2 / GAME_H; this.uData[2] = v.sx; this.uData[3] = 0;
+    q.writeBuffer(this.uBuf, 0, this.uData.buffer, 0, 16);
+
+    const n = Math.min(s.count, MAX_INST);
+    const shadows = s.profile.tier < 2;
+    let ns = 0, np = 0;
+    if (n > 0) {
+      if (shadows) {
+        ns = packShadowInstances(this.set, s, this.sData);
+        q.writeBuffer(this.sBuf, 0, this.sData.buffer, 0, ns * SHADOW_FLOATS * 4);
+      }
+      np = packParticleInstances(this.set, s, this.pData);
+      q.writeBuffer(this.pBuf, 0, this.pData.buffer, 0, np * PARTICLE_FLOATS * 4);
     }
 
-    if (gi > 0) {
-      device.queue.writeBuffer(this.glowInstanceBuffer, 0, glow.subarray(0, gi * 7));
-    }
-
-    // Single render pass: particles, then additive force chains & glows on top
-    const encoder = device.createCommandEncoder();
-    const pass = encoder.beginRenderPass({
-      colorAttachments: [{
-        view: this.context.getCurrentTexture().createView(),
-        clearValue: { r: 0.059, g: 0.059, b: 0.137, a: 1 },
-        loadOp: 'clear',
-        storeOp: 'store',
-      }],
-    });
-    pass.setPipeline(this.pipeline);
-    pass.setVertexBuffer(0, this.quadBuffer);
-    pass.setVertexBuffer(1, this.instanceBuffer);
-    pass.draw(6, instCount);
-
-    if (gi > 0) {
-      pass.setPipeline(this.glowPipeline);
-      pass.setVertexBuffer(0, this.quadBuffer);
-      pass.setVertexBuffer(1, this.glowInstanceBuffer);
-      pass.draw(6, gi);
+    let tex: GPUTexture;
+    try { tex = this.ctx.getCurrentTexture(); } catch { this.lost = true; return; }
+    this.colorAtt.view = tex.createView();
+    const enc = d.createCommandEncoder();
+    const pass = enc.beginRenderPass(this.passDesc);
+    pass.setVertexBuffer(0, this.quad);
+    pass.setPipeline(this.pBg);
+    pass.setBindGroup(0, this.bgGroup);
+    pass.draw(6);
+    if (np > 0) {
+      pass.setBindGroup(0, this.atlasGroup);
+      if (ns > 0) {
+        pass.setPipeline(this.pSprite);
+        pass.setVertexBuffer(1, this.sBuf);
+        pass.draw(6, ns);
+      }
+      pass.setPipeline(this.pParticle);
+      pass.setVertexBuffer(1, this.pBuf);
+      pass.draw(6, np);
     }
     pass.end();
-    device.queue.submit([encoder.finish()]);
-
-    // ---- Canvas2D overlay (text, walls) ----
-    ctx.clearRect(0, 0, GAME_W, GAME_H);
-
-    ctx.fillStyle = '#1e1e45';
-    ctx.fillRect(0, 0, WALL_T, GAME_H);
-    ctx.fillRect(CR, 0, WALL_T, GAME_H);
-    ctx.fillRect(0, CB, GAME_W, WALL_T);
-    ctx.strokeStyle = '#3a3a7a';
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.moveTo(CL, 0); ctx.lineTo(CL, CB); ctx.lineTo(CR, CB); ctx.lineTo(CR, 0);
-    ctx.stroke();
-
-    const dAlpha = dangerAlpha > 0 ? 0.7 + 0.3 * Math.abs(Math.sin(time / 130)) : 0.6;
-    ctx.strokeStyle = `rgba(255,160,0,${dAlpha})`;
-    ctx.lineWidth = 5;
-    ctx.setLineDash([12, 6]);
-    ctx.beginPath();
-    ctx.moveTo(CL, DANGER_Y); ctx.lineTo(CR, DANGER_Y);
-    ctx.stroke();
-    ctx.setLineDash([]);
-    ctx.fillStyle = `rgba(255,160,0,${dAlpha * 0.8})`;
-    ctx.font = '9px sans-serif';
-    ctx.textAlign = 'right';
-    ctx.fillText('DEAD LINE', CR - 4, DANGER_Y - 4);
-
-    // Particle labels
-    if (!gameOver) {
-      for (let i = 0; i < pCount; i++) {
-        const r = pRadius[i];
-        if (!profile.drawParticleLabels && r < profile.minLabelRadius) continue;
-        const fontSize = Math.max(8, Math.floor(r * 0.3));
-        ctx.save();
-        ctx.translate(px[i], py[i]);
-        ctx.rotate(pAngle[i]);
-        ctx.font = `bold ${fontSize}px sans-serif`;
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'middle';
-        ctx.fillStyle = '#3E2723';
-        ctx.fillText(LEVELS[pLevel[i]].sieve, 0, 0);
-        ctx.restore();
-      }
-    }
-
-    // Preview label
-    if (showPreview) {
-      const r = LEVELS[currentLevel].radius;
-      const fontSize = Math.max(8, Math.floor(r * 0.3));
-      ctx.save();
-      ctx.translate(previewX, DROP_Y);
-      ctx.font = `bold ${fontSize}px sans-serif`;
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillStyle = '#3E2723';
-      ctx.fillText(LEVELS[currentLevel].sieve, 0, 0);
-      ctx.restore();
-    }
-
-    // Drop line guide
-    if (profile.showDropGuide && showPreview) {
-      ctx.strokeStyle = 'rgba(255,255,255,0.15)';
-      ctx.lineWidth = 1;
-      ctx.setLineDash([4, 4]);
-      ctx.beginPath();
-      ctx.moveTo(previewX, DROP_Y + LEVELS[currentLevel].radius);
-      ctx.lineTo(previewX, CB);
-      ctx.stroke();
-      ctx.setLineDash([]);
-    }
-
-    // Combo UI
-    if (comboCount > 1) {
-      const remainingRatio = Math.max(0, comboTimer / COMBO_TIMEOUT_STEPS);
-      const cx = GAME_W / 2;
-      const cy = 46;
-      ctx.save();
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.font = '900 24px "Trebuchet MS", sans-serif';
-      ctx.fillStyle = '#ffd54f';
-      ctx.shadowColor = 'rgba(255, 193, 7, 0.4)';
-      ctx.shadowBlur = 12;
-      ctx.fillText(`COMBO x${comboCount}`, cx, cy);
-      ctx.restore();
-
-      const bw = 140;
-      const bh = 5;
-      const bx = cx - bw / 2;
-      const by = cy + 16;
-      ctx.fillStyle = 'rgba(255,255,255,0.12)';
-      ctx.fillRect(bx, by, bw, bh);
-      ctx.fillStyle = '#ffd54f';
-      ctx.fillRect(bx, by, bw * remainingRatio, bh);
-    }
-
-    // Score popups
-    const maxPop = Math.min(scorePopups.length, profile.maxScorePopups);
-    for (let i = 0; i < maxPop; i++) {
-      const sp = scorePopups[i];
-      const alpha = sp.timer / 60;
-      const sz = 14 + (1 - alpha) * 8;
-      ctx.font = `bold ${sz}px sans-serif`;
-      ctx.textAlign = 'center';
-      ctx.fillStyle = `rgba(255,215,0,${alpha})`;
-      ctx.fillText(sp.text, sp.x, sp.y - (60 - sp.timer) * 0.8);
-    }
+    q.submit([enc.finish()]);
   }
+
+  destroy() {
+    try { this.ctx?.unconfigure(); } catch { /* ignore */ }
+    this.bgTex?.destroy();
+    this.atlas.destroy();
+    this.device.destroy();
+  }
+
+  get preferredFormat() { return this.format; }
 }

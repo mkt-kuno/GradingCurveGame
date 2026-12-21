@@ -6,11 +6,13 @@
 <html lang="ja">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
 <meta name="theme-color" content="#0a0a1a">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="粒度分布">
+<meta name="format-detection" content="telephone=no">
 <title>粒度分布ゲーム ～土質工学スイ◯ゲーム～</title>
 <link rel="manifest" href="manifest.json">
 <link rel="apple-touch-icon" href="icons/icon.png">
@@ -19,130 +21,244 @@
 /* ---- Sizing tokens ----
    --u : 1 design px. Wide layout is authored at 1920x1080 (FHD) and scales
          to fill any landscape viewport; tall layout is authored in CSS px. */
-:root{--vh:1vh;--pad:8px;--sat:env(safe-area-inset-top,0px);--sab:env(safe-area-inset-bottom,0px);--sal:env(safe-area-inset-left,0px);--sar:env(safe-area-inset-right,0px)}
+:root{--vh:1vh;--pad:8px;--sat:env(safe-area-inset-top,0px);--sab:env(safe-area-inset-bottom,0px);--sal:env(safe-area-inset-left,0px);--sar:env(safe-area-inset-right,0px);--accent:#FF6B00;--accent2:#FFB366;--panel:#16213e;--line:#2a3a5e}
 @supports(height:100dvh){:root{--vh:1dvh}}
 *{margin:0;padding:0;box-sizing:border-box}
+[hidden]{display:none!important}
 html,body{height:100%;overflow:hidden;overscroll-behavior:none}
-body{background:#0a0a1a;color:#eee;font-family:'Segoe UI','Helvetica Neue',sans-serif;font-size:16px;-webkit-text-size-adjust:100%;touch-action:manipulation;-webkit-user-select:none;user-select:none;-webkit-tap-highlight-color:transparent}
-button{font-family:inherit;touch-action:manipulation}
+body{position:fixed;inset:0;width:100%}
+body{background:#0a0a1a;color:#eee;font-family:'Segoe UI','Hiragino Sans','Hiragino Kaku Gothic ProN','Noto Sans JP','Helvetica Neue',sans-serif;font-size:16px;-webkit-text-size-adjust:100%;text-size-adjust:100%;touch-action:manipulation;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none;-webkit-tap-highlight-color:transparent}
+button{font-family:inherit;touch-action:manipulation;-webkit-user-select:none;user-select:none}
+button:focus{outline:none}
+button:focus-visible{outline:2px solid var(--accent2);outline-offset:2px}
 #app{width:100vw;height:calc(var(--vh)*100);display:grid}
 #game-section{position:relative;line-height:0;align-self:center;justify-self:center}
-#game-canvas{border-radius:12px;display:block;cursor:crosshair;touch-action:none;aspect-ratio:858/925}
-.panel{background:#16213e;border-radius:12px;min-height:0;min-width:0}
-#credit{color:#556;font-weight:bold}
-#credit a{color:#556;text-decoration:none}
+#game-canvas{border-radius:12px;display:block;cursor:crosshair;touch-action:none;aspect-ratio:858/925;-webkit-touch-callout:none}
+/* danger vignette (opacity-only animation: compositor friendly) */
+#game-section::after{content:'';position:absolute;inset:0;border-radius:12px;pointer-events:none;box-shadow:inset 0 0 0 3px rgba(255,50,30,.95),inset 0 0 48px rgba(255,40,20,.55);opacity:0;transition:opacity .25s}
+body.danger #game-section::after{opacity:1;animation:dangerPulse .45s ease-in-out infinite alternate}
+@keyframes dangerPulse{from{opacity:.35}to{opacity:1}}
+.panel{background:var(--panel);border-radius:12px;min-height:0;min-width:0}
+#credit{color:#667;font-weight:bold}
+#credit a{color:#778;text-decoration:none}
 
-/* ---- Game over ---- */
-#game-over{display:none;position:absolute;inset:0;background:rgba(0,0,0,.78);border-radius:12px;flex-direction:column;justify-content:center;align-items:center;gap:16px;z-index:20;line-height:1.3;padding:16px;text-align:center}
-#game-over h2{font-size:clamp(28px,5vmin,46px);color:#FF6B00}
-#game-over p{font-size:clamp(15px,2.4vmin,22px);color:#ccc}
-#game-over button{padding:14px 44px;font-size:clamp(17px,2.4vmin,22px);background:#FF6B00;color:#fff;border:none;border-radius:10px;cursor:pointer}
-#game-over button:hover{background:#CC5500}
-#game-over .go-credit{font-size:11px;color:#778}
-#top-scores{color:#ccc;font-size:clamp(14px,2vmin,18px);text-align:left;line-height:1.8}
-.top-score-row{padding:2px 0}
-.top-score-row b{color:#FFB366}
+/* ---- Buttons ---- */
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:.35em;min-height:44px;padding:0 14px;font-weight:700;font-size:15px;line-height:1.1;color:#ddd;background:var(--panel);border:1px solid var(--line);border-radius:12px;cursor:pointer;white-space:nowrap;transition:background .15s,border-color .15s,transform .08s}
+.btn:active{transform:scale(.96)}
+.btn.is-active{border-color:var(--accent);color:var(--accent2);background:rgba(255,107,0,.12)}
+.btn-primary{background:var(--accent);border-color:var(--accent);color:#fff}
+.btn-primary:hover{background:#E85F00}
+.btn-ghost{background:rgba(255,255,255,.06);border-color:rgba(255,255,255,.14);color:#e6e6f0}
+.btn-ghost:hover{background:rgba(255,255,255,.12)}
+.btn-danger{background:#c0392b;border-color:#c0392b;color:#fff}
+.btn-danger:hover{background:#a93226}
+.btn-icon{min-width:44px;padding:0 10px;font-size:18px}
 
 /* ---- Volume pill (all layouts) ---- */
-#vol-pill{position:fixed;z-index:50;right:calc(12px + var(--sar));bottom:calc(12px + var(--sab));display:flex;align-items:center;gap:6px;padding:4px 10px 4px 4px;border-radius:999px;background:rgba(22,33,62,.72);border:1px solid rgba(127,167,255,.25);backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px);opacity:.55;transition:opacity .2s}
+#vol-pill{position:fixed;z-index:50;right:calc(12px + var(--sar));bottom:calc(12px + var(--sab));display:flex;align-items:center;gap:6px;padding:3px 6px 3px 3px;border-radius:999px;background:rgba(22,33,62,.8);border:1px solid rgba(127,167,255,.25);opacity:.6;transition:opacity .2s}
 #vol-pill:hover,#vol-pill:focus-within{opacity:1}
-#mute-btn{width:40px;height:40px;flex:none;border-radius:50%;border:none;background:rgba(255,255,255,.08);color:#fff;font-size:20px;line-height:1;cursor:pointer}
+#mute-btn,#sfx-btn{width:44px;height:44px;flex:none;border-radius:50%;border:none;background:rgba(255,255,255,.08);color:#fff;font-size:20px;line-height:1;cursor:pointer}
+#sfx-btn{width:44px;height:44px;font-size:12px;font-weight:800;letter-spacing:.5px;color:#cfe;background:rgba(127,167,255,.14)}
+#sfx-btn.off{color:#889;background:rgba(255,255,255,.05);text-decoration:line-through}
 #mute-btn.muted{background:rgba(255,107,0,.25)}
-#vol-slider{-webkit-appearance:none;appearance:none;width:96px;height:28px;background:transparent;cursor:pointer;--fill:50%}
-#vol-slider::-webkit-slider-runnable-track{height:6px;border-radius:3px;background:linear-gradient(90deg,#FF6B00 var(--fill),rgba(255,255,255,.2) var(--fill))}
+#vol-slider{-webkit-appearance:none;appearance:none;width:96px;height:32px;background:transparent;cursor:pointer;--fill:50%;touch-action:pan-x}
+#vol-slider::-webkit-slider-runnable-track{height:6px;border-radius:3px;background:linear-gradient(90deg,var(--accent) var(--fill),rgba(255,255,255,.2) var(--fill))}
 #vol-slider::-moz-range-track{height:6px;border-radius:3px;background:rgba(255,255,255,.2)}
-#vol-slider::-moz-range-progress{height:6px;border-radius:3px;background:#FF6B00}
-#vol-slider::-webkit-slider-thumb{-webkit-appearance:none;width:18px;height:18px;margin-top:-6px;border-radius:50%;background:#fff;border:none}
-#vol-slider::-moz-range-thumb{width:18px;height:18px;border-radius:50%;background:#fff;border:none}
+#vol-slider::-moz-range-progress{height:6px;border-radius:3px;background:var(--accent)}
+#vol-slider::-webkit-slider-thumb{-webkit-appearance:none;width:20px;height:20px;margin-top:-7px;border-radius:50%;background:#fff;border:none}
+#vol-slider::-moz-range-thumb{width:20px;height:20px;border-radius:50%;background:#fff;border:none}
 @media(hover:hover) and (pointer:fine){
   #vol-slider{width:0;opacity:0;transition:width .2s,opacity .2s}
-  #vol-pill{padding-right:4px}
   #vol-pill:hover #vol-slider,#vol-pill:focus-within #vol-slider{width:110px;opacity:1}
-  #vol-pill:hover,#vol-pill:focus-within{padding-right:10px}
 }
+
+/* ---- Soil classes (JIS A 1204) ---- */
+.sc-row{display:flex;border-radius:8px;overflow:hidden;text-align:center}
+.sc-cell{flex:1;padding:.5em .15em;line-height:1.3;border-right:1px solid rgba(0,0,0,.18);color:#2b1d10;font-weight:700}
+.sc-cell.dk{color:#fff6e8}
+.sc-cell:last-child{border-right:none}
+.sc-cell span{display:block;font-size:.72em;font-weight:600;opacity:.85;white-space:nowrap}
 
 /* ================= WIDE (landscape / FHD) ================= */
 body.wide{--u:min(calc(100vw / 1920),calc(var(--vh) * 100 / 1080));--side-min:max(calc(300 * var(--u)),20vw);--gap:calc(12 * var(--u))}
 body.wide #app{grid-template-columns:minmax(0,1fr) auto minmax(0,1fr);gap:var(--gap);padding:calc(var(--pad) + var(--sat)) calc(var(--pad) + var(--sar)) calc(var(--pad) + var(--sab)) calc(var(--pad) + var(--sal))}
 body.wide #game-canvas{height:min(calc(var(--vh)*100 - 2*var(--pad) - var(--sat) - var(--sab)),calc((100vw - 2*var(--side-min) - 2*var(--gap) - 2*var(--pad) - var(--sal) - var(--sar)) * 925 / 858));width:auto}
 body.wide #left-panel,body.wide #right-panel{display:flex;flex-direction:column;gap:var(--gap);min-height:0;overflow:hidden}
-body.wide .panel{padding:calc(18 * var(--u))}
-body.wide .panel h3{font-size:max(12px,calc(30 * var(--u)));color:#FF6B00;letter-spacing:1px;margin-bottom:calc(10 * var(--u))}
-body.wide #chart-panel{flex:1;display:flex;flex-direction:column}
-body.wide #chart-wrap{flex:1;min-height:0;display:flex;justify-content:center}
-#chart-wrap{position:relative}
+body.wide .panel{padding:calc(18 * var(--u));flex-shrink:0}
+body.wide .panel h3{font-size:max(12px,calc(28 * var(--u)));color:var(--accent);letter-spacing:1px;margin-bottom:calc(10 * var(--u))}
+body.wide #chart-panel{display:flex;flex-direction:column;flex:0 1 auto;min-height:0}
+body.wide #chart-wrap{width:100%;aspect-ratio:1/.9;flex:0 1 auto;min-height:calc(140 * var(--u))}
+#chart-wrap{position:relative;min-width:0}
 #chart-wrap>svg{position:absolute;inset:0;display:block;border-radius:8px;width:100%;height:100%}
-body.wide #grading-params{font-size:max(10px,calc(19 * var(--u)));color:#bbb;margin-top:calc(8 * var(--u));line-height:1.6}
+body.wide #grading-params{font-size:max(11px,calc(19 * var(--u)));color:#c4c8d8;margin-top:calc(8 * var(--u));line-height:1.55}
 body.wide #soil-class{margin-top:calc(10 * var(--u))}
-body.wide .sc-title{font-size:max(11px,calc(24 * var(--u)));color:#FF6B00;margin-bottom:calc(6 * var(--u));font-weight:bold}
-.sc-row{display:flex;border-radius:8px;overflow:hidden;text-align:center}
-body.wide .sc-row{font-size:max(9px,calc(16 * var(--u)))}
-.sc-cell{flex:1;padding:.6em .2em;line-height:1.4;border-right:1px solid rgba(0,0,0,.15);color:#fff;text-shadow:0 0 2px #4E3420,0 0 2px #4E3420,0 0 3px #4E3420,0 0 3px #4E3420}
-.sc-cell:last-child{border-right:none}
-.sc-cell span{font-size:.75em;opacity:.8}
-body.wide #score-value{font-size:max(24px,calc(80 * var(--u)));font-weight:bold;color:#FFB366;text-align:right;line-height:1}
-body.wide #high-score{font-size:max(10px,calc(18 * var(--u)));color:#aab;margin-top:calc(6 * var(--u))}
-body.wide #score-restart-btn{margin-top:calc(12 * var(--u));width:100%;padding:calc(10 * var(--u)) 0;font-size:max(11px,calc(18 * var(--u)));font-weight:bold;background:#FF6B00;color:#fff;border:none;border-radius:6px;cursor:pointer}
-body.wide #score-restart-btn:hover{background:#CC5500}
+body.wide .sc-title{font-size:max(11px,calc(20 * var(--u)));color:var(--accent2);margin-bottom:calc(6 * var(--u));font-weight:bold}
+body.wide .sc-row{font-size:max(9px,calc(15 * var(--u)))}
+body.wide #score-value{font-size:max(26px,calc(80 * var(--u)));font-weight:bold;color:var(--accent2);text-align:right;line-height:1;transform-origin:right center;font-variant-numeric:tabular-nums}
+body.wide #high-score{font-size:max(11px,calc(18 * var(--u)));color:#aab;margin-top:calc(6 * var(--u));text-align:right}
+body.wide #high-score.record{color:#FFD54F}
+body.wide .btn-row{display:flex;gap:calc(10 * var(--u));margin-top:calc(12 * var(--u))}
+body.wide .btn-row .btn{flex:1 1 0;min-width:0;white-space:normal;text-align:center;min-height:max(44px,calc(52 * var(--u)));font-size:max(12px,calc(18 * var(--u)));border-radius:8px;padding:0 6px}
 body.wide #next-preview{display:flex;align-items:center;gap:calc(14 * var(--u))}
-body.wide #next-canvas{width:calc(96 * var(--u));height:calc(96 * var(--u));min-width:40px;min-height:40px}
+body.wide #next-canvas{width:max(40px,calc(96 * var(--u)));height:max(40px,calc(96 * var(--u)));flex:none}
 body.wide #next-name{font-size:max(12px,calc(24 * var(--u)));color:#ddd}
 #model-buttons{display:flex;gap:8px;margin-bottom:calc(12 * var(--u))}
-body.wide #model-buttons button{flex:1;padding:calc(12 * var(--u)) 0;font-size:max(11px,calc(18 * var(--u)));font-weight:bold;border:2px solid #2a3a5e;background:transparent;color:#888;border-radius:6px;cursor:pointer;transition:all .2s}
-#model-buttons button.active{border-color:#FF6B00;color:#FF6B00;background:rgba(233,69,96,.1)}
-#model-buttons button:hover{border-color:#FF6B00}
-body.wide #chk-wrap{display:flex;align-items:center;font-size:max(11px,calc(18 * var(--u)));color:#aaa;cursor:pointer}
-#chk-forces{accent-color:#FF6B00;margin-right:8px;transform:scale(1.2)}
-body.wide #controls-panel p{font-size:max(10px,calc(20 * var(--u)));color:#888;line-height:1.7}
+body.wide #model-buttons .btn{flex:1 1 0;min-width:0;min-height:max(44px,calc(52 * var(--u)));font-size:max(12px,calc(18 * var(--u)));border:2px solid var(--line);background:transparent;color:#999;border-radius:8px}
+body.wide #model-buttons .btn.active,#model-buttons .btn.active{border-color:var(--accent);color:var(--accent);background:rgba(255,107,0,.1)}
+body.wide #model-buttons .btn:hover{border-color:var(--accent)}
+body.wide #chk-wrap{display:flex;align-items:center;min-height:max(32px,calc(44 * var(--u)));font-size:max(12px,calc(18 * var(--u)));color:#bbb;cursor:pointer}
+#chk-forces{accent-color:var(--accent);margin-right:10px;width:18px;height:18px;flex:none}
+body.wide #controls-panel p{font-size:max(11px,calc(19 * var(--u)));color:#9aa;line-height:1.65}
+#controls-panel kbd{display:inline-block;min-width:1.6em;padding:0 .3em;border:1px solid #445;border-bottom-width:2px;border-radius:4px;font:inherit;font-size:.85em;text-align:center;color:#cdd;background:rgba(255,255,255,.04)}
 body.wide #compact-hint{font-size:max(9px,calc(13 * var(--u)));color:#7fa7ff;margin-top:calc(6 * var(--u))}
-body.wide #credit{margin-top:auto;font-size:max(9px,calc(14 * var(--u)));line-height:1.5;padding:0 0 56px}
+body.wide #credit{margin-top:auto;font-size:max(9px,calc(14 * var(--u)));line-height:1.5;padding:0 0 60px}
 body.wide #mobile-hud,body.wide #mobile-ctrl{display:none}
-/* very short landscape (phones on their side): drop secondary content */
-body.wide .panel{flex-shrink:0}
+/* phones on their side: drop secondary content */
 body.short #soil-class,body.short #controls-panel,body.short #compact-hint,body.short .panel h3,body.short #credit,body.short #high-score{display:none}
 body.short #right-panel{justify-content:flex-start}
-body.short #vol-pill{bottom:calc(6px + var(--sab))}
+/* phone landscape: no free corner for the pill; volume/SE live in the pause menu */
+body.short #vol-pill{display:none}
+body.short #vol-slider{display:none}
+body.short .btn-row .bl{display:none}
+body.short .btn-row .bi{font-size:18px}
+.btn .bi{font-style:normal}
+body.short .btn-row{margin-top:6px}
+body.short #model-buttons{margin-bottom:4px}
+body.short.wide .panel{padding:8px}
+body.short #score-value{font-size:30px}
+/* touch screens in landscape (tablets): keep >= 44px targets */
+@media(pointer:coarse){
+  body.wide .btn-row .btn,body.wide #model-buttons .btn{min-height:44px}
+  body.wide #chk-wrap{min-height:44px}
+}
 
-/* ================= TALL (phone portrait, right-thumb play) =================
-   Top: HUD + grading curve (read-only, out of thumb reach is fine)
-   Bottom: action row + board (thumb zone)                                   */
+/* ================= TALL (portrait, right-thumb play) =================
+   Top: HUD + grading curve (read-only)
+   Bottom: action row + board (thumb zone)                               */
 body.tall{--hud-reserve:max(200px,calc(var(--vh)*24))}
 body.tall #app{grid-template-columns:minmax(0,1fr) auto;grid-template-rows:auto minmax(0,1fr) auto auto;grid-template-areas:"hud vol" "chart chart" "ctrl ctrl" "game game";gap:6px;padding:calc(6px + var(--sat)) calc(6px + var(--sar)) calc(6px + var(--sab)) calc(6px + var(--sal))}
 body.tall #game-section{grid-area:game}
 body.tall #game-canvas{width:min(calc(100vw - 12px - var(--sal) - var(--sar)),calc((var(--vh)*100 - var(--hud-reserve) - var(--sat) - var(--sab)) * 858 / 925));height:auto;cursor:default}
 body.tall #right-panel{display:none}
-body.tall #left-panel{grid-area:chart;display:flex;min-height:0}
+body.tall #left-panel{grid-area:chart;display:flex;min-height:0;container-type:size;container-name:chartbox}
+body.tall #controls-panel{display:none}
 body.tall #chart-panel{flex:1;display:flex;flex-direction:row;gap:6px;padding:6px;min-height:0;background:rgba(22,33,62,.6)}
 body.tall #chart-panel h3,body.tall #soil-class{display:none}
 body.tall #chart-wrap{flex:1;min-width:0;min-height:0}
-body.tall #grading-params{flex:0 0 auto;max-width:42%;align-self:center;font-size:11px;line-height:1.55;color:#bbc}
+body.tall #grading-params{flex:0 0 auto;max-width:42%;align-self:center;font-size:11px;line-height:1.5;color:#c4c8d8;overflow:hidden}
+/* enough height: chart full width, parameters as a strip underneath */
+@container chartbox (min-height: 230px){
+  #chart-panel{flex-direction:column!important}
+  #grading-params{max-width:none!important;align-self:stretch!important}
+}
 body.tall #mobile-hud{grid-area:hud;display:flex;gap:6px;min-width:0}
-body.tall #mobile-ctrl{grid-area:ctrl;display:flex;gap:6px;justify-content:flex-end}
-body.tall #vol-pill{position:static;grid-area:vol;align-self:stretch;opacity:.9;padding-right:8px}
-body.tall #vol-slider{width:clamp(56px,20vw,110px)}
-@media(max-width:360px){body.tall #hi-chip{display:none}.hud-chip strong{font-size:15px}}
+body.tall #mobile-ctrl{grid-area:ctrl;display:flex;gap:6px;align-items:center}
+body.tall #vol-pill{position:static;grid-area:vol;align-self:stretch;opacity:.95;padding-right:6px}
+body.tall #vol-slider{width:clamp(48px,16vw,110px)}
+@media(max-width:419px){body.tall #vol-slider{display:none}body.tall #vol-pill{padding-right:3px}}
 body.tall #credit{display:none}
-.hud-chip{flex:1;min-width:0;background:rgba(22,33,62,.78);border:1px solid rgba(127,167,255,.2);border-radius:10px;padding:5px 8px;line-height:1.15}
-.hud-chip span{display:block;font-size:10px;color:#aab;letter-spacing:.5px}
-.hud-chip strong{display:flex;align-items:center;gap:5px;font-size:17px;color:#fff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-#compact-score{color:#FFB366}
+@media(min-width:600px){body.tall{--hud-reserve:calc(var(--vh)*33)}}
+.hud-chip{flex:1;min-width:0;background:rgba(22,33,62,.82);border:1px solid rgba(127,167,255,.2);border-radius:10px;padding:4px 8px;line-height:1.15;display:flex;flex-direction:column;justify-content:center}
+.hud-chip span{display:block;font-size:10.5px;color:#aab;letter-spacing:.6px;font-weight:600}
+.hud-chip strong{display:flex;align-items:center;gap:5px;font-size:18px;color:#fff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-variant-numeric:tabular-nums}
+#hi-chip.record{border-color:#FFD54F}
+#hi-chip.record strong{color:#FFD54F}
+#compact-score{color:var(--accent2);display:inline-block}
 #compact-next-dot{display:inline-block;border-radius:50%;border:2px solid #999;flex:none}
-#mobile-ctrl button{min-height:44px;padding:0 14px;font-size:14px;font-weight:700;background:#16213e;color:#ddd;border:1px solid #2a3a5e;border-radius:12px}
-#mobile-ctrl button.is-active{border-color:#FF6B00;color:#FFB366;background:rgba(255,107,0,.12)}
-#compact-reset-btn{margin-right:auto;color:#FF8A3D!important}
+#mobile-ctrl .btn{font-size:14px;padding:0 12px}
+#mobile-ctrl .spacer{flex:1}
+#compact-reset-btn{color:#FF8A3D}
 #mobile-hud,#mobile-ctrl{display:none}
+@media(max-width:374px){body.tall #hi-chip{display:none}.hud-chip strong{font-size:16px}#mobile-ctrl .btn{padding:0 9px;font-size:13px}}
+
+/* ================= Overlays (start / pause / game over / confirm) ================= */
+.overlay{position:fixed;inset:0;z-index:60;display:flex;align-items:center;justify-content:center;padding:calc(12px + var(--sat)) calc(12px + var(--sar)) calc(12px + var(--sab)) calc(12px + var(--sal));background:rgba(5,7,18,.66);line-height:1.4;touch-action:none;animation:ovFade .18s ease-out}
+.ov-card{position:relative;width:min(max(540px,56vmin),100%);max-height:100%;overflow:auto;overscroll-behavior:contain;touch-action:pan-y;-webkit-overflow-scrolling:touch;background:linear-gradient(180deg,#1d2950 0%,#121a33 100%);border:1px solid rgba(255,179,102,.28);border-radius:18px;padding:clamp(16px,3.6vmin,30px);box-shadow:0 18px 60px rgba(0,0,0,.55);text-align:center;animation:ovPop .22s cubic-bezier(.2,1.3,.5,1)}
+@keyframes ovFade{from{opacity:0}to{opacity:1}}
+@keyframes ovPop{from{transform:scale(.92);opacity:0}to{transform:none;opacity:1}}
+.ov-card h1{font-size:clamp(26px,6vmin,44px);color:var(--accent2);letter-spacing:1px;line-height:1.15}
+.ov-card h2{font-size:clamp(24px,5vmin,40px);color:var(--accent);line-height:1.15}
+.ov-sub{font-size:clamp(12px,2.2vmin,16px);color:#9fb0d8;margin-top:4px}
+.ov-actions{display:flex;flex-wrap:wrap;gap:10px;justify-content:center;margin-top:clamp(12px,2.4vmin,20px)}
+.ov-actions .btn{min-height:50px;font-size:clamp(15px,2.3vmin,19px);padding:0 22px;border-radius:12px}
+.ov-hint{font-size:clamp(12px,1.5vmin,15px);color:#8090b8;margin-top:10px}
+.howto{list-style:none;text-align:left;margin:clamp(10px,2.4vmin,18px) auto 0;display:grid;gap:7px;font-size:clamp(12.5px,1.9vmin,18px);color:#d6dbea;max-width:min(100%,max(460px,52vmin))}
+.howto li{display:grid;grid-template-columns:1.7em 1fr;align-items:start}
+.howto li i{font-style:normal;text-align:center}
+.howto small{display:block;color:#8f9cc0;font-size:.86em}
+.howto .keys{display:block}
+@media(pointer:coarse){.howto .keys,.kb-only{display:none}}
+.ov-best{display:flex;justify-content:center;gap:10px;flex-wrap:wrap;margin-top:clamp(10px,2vmin,16px)}
+.ov-best div{background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.08);border-radius:10px;padding:6px 12px;font-size:clamp(12px,1.5vmin,15px);color:#aab}
+.ov-best b{display:block;font-size:clamp(20px,2.6vmin,28px);color:var(--accent2);font-variant-numeric:tabular-nums}
+.ov-tap{animation:blink 1.6s ease-in-out infinite}
+@keyframes blink{50%{opacity:.35}}
+/* game over */
+.go-grid{display:grid;gap:clamp(10px,2vmin,16px)}
+.go-record{display:inline-block;margin-top:8px;padding:4px 14px;border-radius:999px;font-weight:800;font-size:clamp(13px,2.2vmin,17px);color:#2a1600;background:linear-gradient(90deg,#FFD54F,#FFB300);box-shadow:0 0 18px rgba(255,200,40,.55);animation:recordPulse 1s ease-in-out infinite alternate}
+.go-record.today{background:linear-gradient(90deg,#9fd3ff,#64b5f6);box-shadow:0 0 14px rgba(100,181,246,.45)}
+@keyframes recordPulse{to{transform:scale(1.06)}}
+.go-score-label{font-size:clamp(13px,1.7vmin,17px);color:#aab;margin-top:6px}
+.go-score{font-size:clamp(40px,9vmin,68px);font-weight:800;color:var(--accent2);line-height:1.05;font-variant-numeric:tabular-nums}
+.go-stats{display:grid;grid-template-columns:1fr 1fr;gap:8px;text-align:left}
+.go-stats>div{background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.08);border-radius:10px;padding:7px 10px;min-width:0}
+.go-stats span{display:block;font-size:clamp(11px,1.45vmin,15px);color:#9aa3c0;letter-spacing:.3px}
+.go-stats b{display:block;font-size:clamp(15px,2.5vmin,24px);color:#fff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.go-stats small{display:block;font-size:clamp(11.5px,1.6vmin,16px);color:#c9cfe2;font-variant-numeric:tabular-nums}
+.go-stats .wide-cell{grid-column:1/-1}
+.go-stats .good b{color:#8BE28B}
+.go-top-title{font-size:clamp(12px,1.5vmin,15px);color:#9aa3c0;text-align:left;margin-bottom:4px;letter-spacing:.5px}
+#top-scores{list-style:none;text-align:left;font-size:clamp(12.5px,1.8vmin,18px);color:#ccd}
+.top-score-row{display:grid;grid-template-columns:1.6em 1fr auto;gap:6px;align-items:baseline;padding:4px 8px;border-radius:8px}
+.top-score-row:nth-child(odd){background:rgba(255,255,255,.035)}
+.top-score-row em{font-style:normal;color:#8f9cc0;font-size:.85em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.top-score-row b{color:var(--accent2);font-variant-numeric:tabular-nums}
+.top-score-row.me{background:rgba(255,179,102,.16);outline:1px solid rgba(255,179,102,.45)}
+.go-credit{display:block;font-size:clamp(11px,1.25vmin,14px);color:#778;margin-top:10px}
+@media (orientation:landscape) and (max-height:520px){
+  .ov-card{width:min(760px,100%)}
+  #go-card .go-grid{grid-template-columns:1fr 1fr;align-items:start}
+  #start-card{width:min(720px,100%)}
+  #start-card .howto{grid-template-columns:1fr 1fr;max-width:none;column-gap:16px}
+  .go-score{font-size:42px}
+  .ov-card{padding:14px 18px}
+  .ov-card h1{font-size:24px}
+  .howto{font-size:12px;gap:4px;margin-top:8px}
+  .ov-best{margin-top:8px}
+  .ov-best div{padding:3px 10px}
+  .ov-best b{font-size:16px}
+  .ov-actions{margin-top:10px}
+  .ov-actions .btn{min-height:44px}
+  .ov-hint{margin-top:6px}
+}
+/* confirm */
+#confirm-card{width:min(460px,100%)}
+#confirm-card .ov-actions .btn{flex:1 1 0;min-width:0;padding:0 10px;white-space:normal}
+#confirm-msg{font-size:clamp(16px,2.6vmin,20px);margin:4px 0 2px;color:#eef}
+#confirm-sub{font-size:clamp(13px,1.6vmin,16px);color:#9aa3c0}
+#pause-card .pause-settings{display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:8px 12px;margin-top:16px;padding-top:12px;border-top:1px solid rgba(255,255,255,.08);font-size:13px;color:#aab}
+#pause-vol{-webkit-appearance:none;appearance:none;width:min(180px,40vw);height:32px;background:transparent;--fill:50%;touch-action:pan-x}
+#pause-vol::-webkit-slider-runnable-track{height:6px;border-radius:3px;background:linear-gradient(90deg,var(--accent) var(--fill),rgba(255,255,255,.2) var(--fill))}
+#pause-vol::-webkit-slider-thumb{-webkit-appearance:none;width:22px;height:22px;margin-top:-8px;border-radius:50%;background:#fff;border:none}
+#pause-vol::-moz-range-track{height:6px;border-radius:3px;background:rgba(255,255,255,.2)}
+#pause-vol::-moz-range-progress{height:6px;border-radius:3px;background:var(--accent)}
+#pause-vol::-moz-range-thumb{width:22px;height:22px;border-radius:50%;background:#fff;border:none}
+#pause-sfx{min-height:44px;font-size:13px}
+#pause-card .pause-score{font-size:14px;color:#aab;margin-top:6px}
+#pause-card .pause-score b{color:var(--accent2);font-size:20px}
 </style>
 </head>
 <body class="wide">
 <div id="app">
   <div id="vol-pill">
-    <button id="mute-btn" type="button" aria-label="Mute BGM" aria-pressed="false">&#x1F50A;</button>
-    <input id="vol-slider" type="range" min="0" max="100" step="1" value="50" aria-label="BGM volume">
+    <button id="mute-btn" type="button" aria-label="Mute" aria-pressed="false">&#x1F50A;</button>
+    <input id="vol-slider" type="range" min="0" max="100" step="1" value="50" aria-label="Master volume">
+    <button id="sfx-btn" type="button" aria-label="Sound effects on/off" aria-pressed="true" title="効果音 / Sound effects">SE</button>
   </div>
   <div id="mobile-hud">
     <div class="hud-chip"><span>SCORE</span><strong id="compact-score">0</strong></div>
     <div class="hud-chip" id="hi-chip"><span>BEST</span><strong id="compact-hi">0</strong></div>
-    <div class="hud-chip"><span>NEXT</span><strong><i id="compact-next-dot"></i><b id="compact-next">-</b></strong></div>
+    <div class="hud-chip"><span>NEXT mm</span><strong><i id="compact-next-dot"></i><b id="compact-next">-</b></strong></div>
   </div>
   <div id="left-panel">
     <div class="panel" id="chart-panel">
@@ -150,40 +266,43 @@ body.tall #credit{display:none}
       <div id="chart-wrap"></div>
       <div id="grading-params"></div>
       <div id="soil-class">
-        <div class="sc-title">土粒子の区分 (JIS A 1204)</div>
+        <div class="sc-title">土粒子の区分 / Soil fractions (JIS A 1204)</div>
         <div class="sc-row">
-          <div class="sc-cell" style="background:#EAE4D8">粘土<br><span>&lt;0.005mm</span></div>
-          <div class="sc-cell" style="background:#E0D8C8">シルト<br><span>0.005～0.075</span></div>
-          <div class="sc-cell" style="background:#D2C4A8">砂<br><span>0.075～2mm</span></div>
-          <div class="sc-cell" style="background:#C4B49C">細礫<br><span>2～4.75mm</span></div>
-          <div class="sc-cell" style="background:#A89070">中礫<br><span>4.75～19mm</span></div>
-          <div class="sc-cell" style="background:#7E5E38">粗礫<br><span>19～75mm</span></div>
-          <div class="sc-cell" style="background:#4E3420">石分<br><span>≥75mm</span></div>
+          <div class="sc-cell" style="background:#EDE6D6">粘土<span>&lt;0.005</span></div>
+          <div class="sc-cell" style="background:#E0D6C0">シルト<span>~0.075</span></div>
+          <div class="sc-cell" style="background:#D2C2A2">砂<span>~2mm</span></div>
+          <div class="sc-cell" style="background:#BFAA86">細礫<span>~4.75</span></div>
+          <div class="sc-cell dk" style="background:#94785A">中礫<span>~19</span></div>
+          <div class="sc-cell dk" style="background:#6E5236">粗礫<span>~75</span></div>
+          <div class="sc-cell dk" style="background:#4A3220">石分<span>≥75mm</span></div>
         </div>
       </div>
     </div>
+    <div class="panel" id="controls-panel">
+      <h3>操作方法 / How to play</h3>
+      <p>同じ粒径どうしで合体 → 大きな粒へ。<br>点線を越えた状態が続くとゲームオーバー。<br>マウス/タッチ: 狙う・クリック/タップ: 落とす<br><kbd>←</kbd><kbd>→</kbd>/<kbd>A</kbd><kbd>D</kbd> 移動 &nbsp;<kbd>Space</kbd>/<kbd>Enter</kbd> 落とす<br><kbd>P</kbd>/<kbd>Esc</kbd> 一時停止 &nbsp;<kbd>R</kbd> リセット</p>
+      <div id="compact-hint"></div>
+    </div>
   </div>
   <div id="mobile-ctrl">
-    <button id="compact-reset-btn" type="button">↺ RESET</button>
-    <button id="compact-model-btn" type="button">HOOKE</button>
-    <button id="compact-force-btn" type="button">CHAIN ON</button>
+    <button id="m-pause-btn" class="btn btn-icon" type="button" aria-label="一時停止 / Pause">❚❚</button>
+    <button id="compact-reset-btn" class="btn" type="button">↺ RESET</button>
+    <span class="spacer"></span>
+    <button id="compact-model-btn" class="btn" type="button">HOOKE</button>
+    <button id="compact-force-btn" class="btn" type="button">CHAIN ON</button>
   </div>
   <div id="game-section">
     <canvas id="game-canvas" width="858" height="925"></canvas>
-    <div id="game-over">
-      <h2>GAME OVER</h2>
-      <p>最終スコア / FinalScore: <span id="final-score">0</span></p>
-      <div id="top-scores"></div>
-      <button id="restart-btn">もう一度 / Again</button>
-      <small class="go-credit">BGM:「実験中・証明中」ゆーぎり (DOVA-SYNDROME)</small>
-    </div>
   </div>
   <div id="right-panel">
     <div class="panel" id="score-panel">
       <h3>スコア / Score</h3>
       <div id="score-value">0</div>
-      <div id="high-score">今日のハイスコア / Todays HighScore: 0</div>
-      <button id="score-restart-btn" type="button">リセット / Reset</button>
+      <div id="high-score">今日のベスト / Today's best: 0</div>
+      <div class="btn-row">
+        <button id="pause-btn" class="btn btn-ghost" type="button" aria-label="一時停止 / Pause"><i class="bi">❚❚</i><span class="bl">一時停止 / Pause</span></button>
+        <button id="score-restart-btn" class="btn btn-ghost" type="button" aria-label="リセット / Reset"><i class="bi">↺</i><span class="bl">リセット / Reset</span></button>
+      </div>
     </div>
     <div class="panel">
       <h3>次の粒子 / Next</h3>
@@ -193,25 +312,103 @@ body.tall #credit{display:none}
       </div>
     </div>
     <div class="panel" id="model-panel">
-      <h3>接触モデル / Model</h3>
+      <h3>接触モデル / Contact model</h3>
       <div id="model-buttons">
-        <button id="btn-hooke" class="active">Hooke</button>
-        <button id="btn-hertz">Hertz</button>
+        <button id="btn-hooke" class="btn active" type="button">Hooke</button>
+        <button id="btn-hertz" class="btn" type="button">Hertz</button>
       </div>
       <label id="chk-wrap">
         <input type="checkbox" id="chk-forces" checked>
-        力の連鎖表示 / Chain Reaction
+        力の連鎖表示 / Force chains
       </label>
     </div>
-    <div class="panel" id="controls-panel">
-      <h3>操作方法</h3>
-      <p>マウス/タッチ: 位置決め<br/>クリック/タップ: ドロップ<br/>← → / A D: 移動<br/>スペース: ドロップ</p>
-      <div id="compact-hint"></div>
-    </div>
-    <footer id="credit"><span id="app-version">Application: version 3.8.0</span> | 開発者: 桑野研究室 ゲーム開発部（GDD） 顧問 久野 洵   |   BGM: <a href="https://dova-s.jp/bgm/detail/8536" target="_blank" rel="noopener" style="color:#444;text-decoration:none">「実験中・証明中」</a> written by ゆーぎり (DOVA-SYNDROME)</footer>
+    <footer id="credit"><span id="app-version">Application: version 3.9.0</span> | 開発者: 桑野研究室 ゲーム開発部（GDD） 顧問 久野 洵   |   BGM: <a href="https://dova-s.jp/bgm/detail/8536" target="_blank" rel="noopener">「実験中・証明中」</a> written by ゆーぎり (DOVA-SYNDROME)</footer>
   </div>
 </div>
-<audio id="bgm" src="bgm.opus" loop preload="auto"></audio>
+
+<!-- Start screen -->
+<div id="start-screen" class="overlay" role="dialog" aria-modal="true" aria-labelledby="start-title">
+  <div class="ov-card" id="start-card">
+    <h1 id="start-title">粒度分布ゲーム</h1>
+    <p class="ov-sub">土質工学メロンゲーム / Grading Curve Game</p>
+    <ul class="howto">
+      <li><i>🪨</i><span>同じ粒径の粒子がふれると合体して大きくなる<small>Equal grains merge into the next sieve size</small></span></li>
+      <li><i>👆</i><span>ドラッグで狙って、指を離す/タップで落とす。下スワイプでも落下<small>Drag to aim, release or tap to drop, swipe down to drop</small></span></li>
+      <li class="keys"><i>⌨️</i><span>←→ / A D 移動・Space / Enter 落下・P / Esc 一時停止・R リセット<small>Move, drop, pause, reset</small></span></li>
+      <li><i>⚠️</i><span>点線より上に積もった状態が約2秒続くとゲームオーバー<small>Stay above the dashed line for ~2 s and it's over</small></span></li>
+      <li><i>📈</i><span>粒径加積曲線で粒度（Uc, Uc'）をチェック<small>Watch your grading curve, Uc and Uc'</small></span></li>
+    </ul>
+    <div class="ov-best">
+      <div>今日のベスト / Today<b id="start-best">0</b></div>
+      <div>自己ベスト / All-time<b id="start-top">0</b></div>
+    </div>
+    <div class="ov-actions">
+      <button id="start-btn" class="btn btn-primary" type="button">▶ スタート / Start</button>
+    </div>
+    <p class="ov-hint ov-tap">画面のどこかをタップでも開始 / Tap anywhere to start</p>
+  </div>
+</div>
+
+<!-- Pause -->
+<div id="pause-screen" class="overlay" role="dialog" aria-modal="true" aria-labelledby="pause-title" hidden>
+  <div class="ov-card" id="pause-card">
+    <h2 id="pause-title">一時停止 / Paused</h2>
+    <p class="pause-score">スコア / Score <b id="pause-score">0</b></p>
+    <div class="ov-actions">
+      <button id="resume-btn" class="btn btn-primary" type="button">▶ 再開 / Resume</button>
+      <button id="pause-restart-btn" class="btn btn-ghost" type="button">↺ リスタート / Restart</button>
+    </div>
+    <div class="pause-settings">
+      <label for="pause-vol">音量 / Volume</label>
+      <input id="pause-vol" type="range" min="0" max="100" step="1" value="50" aria-label="Master volume">
+      <button id="pause-sfx" class="btn btn-ghost" type="button" aria-pressed="true">効果音 / SE: ON</button>
+    </div>
+    <p class="ov-hint">P / Esc で再開 / Press P or Esc to resume</p>
+  </div>
+</div>
+
+<!-- Game over -->
+<div id="game-over" class="overlay" role="dialog" aria-modal="true" aria-labelledby="go-title" hidden>
+  <div class="ov-card" id="go-card">
+    <div class="go-grid">
+      <div class="go-main">
+        <h2 id="go-title">GAME OVER</h2>
+        <div id="go-record" class="go-record" hidden>NEW RECORD! 新記録</div>
+        <div class="go-score-label">最終スコア / Final score</div>
+        <div id="final-score" class="go-score">0</div>
+        <div class="go-stats">
+          <div><span>合体 / Merges</span><b id="go-merges">0</b></div>
+          <div><span>粒子数 / Grains</span><b id="go-count">0</b></div>
+          <div class="wide-cell"><span>最大粒子 / Largest grain</span><b id="go-largest">-</b></div>
+          <div class="wide-cell" id="go-grading-cell"><span>粒度判定 / Grading</span><b id="go-grading">----</b><small id="go-uc">Uc — &nbsp; Uc' —</small></div>
+        </div>
+      </div>
+      <div class="go-side">
+        <div class="go-top-title">トップ3 / Top 3</div>
+        <ol id="top-scores"></ol>
+        <div class="ov-actions">
+          <button id="restart-btn" class="btn btn-primary" type="button">もう一度 / Again</button>
+        </div>
+        <small class="go-credit">BGM:「実験中・証明中」ゆーぎり (DOVA-SYNDROME)</small>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Confirm -->
+<div id="confirm-dialog" class="overlay" role="alertdialog" aria-modal="true" aria-labelledby="confirm-msg" hidden style="z-index:70">
+  <div class="ov-card" id="confirm-card">
+    <p id="confirm-msg">リセットしますか？</p>
+    <p id="confirm-sub">Reset the game? 現在のスコアは記録されません</p>
+    <div class="ov-actions">
+      <button id="confirm-no" class="btn btn-ghost" type="button">キャンセル / Cancel</button>
+      <button id="confirm-yes" class="btn btn-danger" type="button">リセット / Reset</button>
+    </div>
+    <p class="ov-hint kb-only">Y: リセット / Reset &nbsp;·&nbsp; N, Esc: キャンセル / Cancel</p>
+  </div>
+</div>
+
+<audio id="bgm" src="bgm.opus" loop preload="auto" playsinline></audio>
 <script src="dist/game.js"></script>
 </body>
 </html>
